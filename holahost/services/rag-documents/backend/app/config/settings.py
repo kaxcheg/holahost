@@ -11,7 +11,7 @@ class Settings(AppRoleSettings):
 
     One class with an `env` discriminator rather than per-env subclasses: there is a single
     config source (`os.environ`), and staging/prod populate `POSTGRES_PASSWORD` via
-    `scripts.bootstrap._fetch_password_if_needed` before this class is constructed.
+    `scripts.startup.fetch_password_if_needed` before this class is constructed.
 
     Inherits the application's Postgres identity from `holahost_db.AppRoleSettings`, so
     those credentials have one declaration shared with `scripts/provision_app_role.py`.

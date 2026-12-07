@@ -4,7 +4,7 @@ import pytest
 from pydantic import ValidationError
 
 from config.settings import Settings
-from interface.http.dependencies import get_auth_config
+from interface.http.singletons import get_auth_config
 
 
 def _env(monkeypatch: pytest.MonkeyPatch, **overrides: str) -> None:
@@ -60,7 +60,7 @@ class TestSettings:
         assert "user:pass" not in repr(settings.database_url)
         assert (
             settings.database_url.get_secret_value()
-            == "postgresql+psycopg://user:pass@postgres:5432/rag_documents"
+            == "postgresql://user:pass@postgres:5432/rag_documents"
         )
 
     def test_database_url_uses_custom_host_and_port(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -70,7 +70,7 @@ class TestSettings:
         settings = Settings()
         assert (
             settings.database_url.get_secret_value()
-            == "postgresql+psycopg://user:pass@localhost:55432/rag_documents"
+            == "postgresql://user:pass@localhost:55432/rag_documents"
         )
 
     def test_database_url_percent_encodes_special_characters(
@@ -82,7 +82,7 @@ class TestSettings:
         settings = Settings()
         assert (
             settings.database_url.get_secret_value()
-            == "postgresql+psycopg://user:p%40ss%3Aword@postgres:5432/rag_documents"
+            == "postgresql://user:p%40ss%3Aword@postgres:5432/rag_documents"
         )
 
 

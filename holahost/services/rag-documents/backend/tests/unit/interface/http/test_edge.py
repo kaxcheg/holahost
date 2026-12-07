@@ -1,28 +1,34 @@
-"""Unit tests for this service's edge policy.
+"""Unit tests for this service's edge policy, with no web framework in sight.
 
 The point of these is *ordering*. Each of the four checks is easy to get right on its
 own; what the platform contract fixes is which one wins when several would fail, and —
 the reason any of this is middleware at all — that none of them waits for the request
 body to be read first.
+
+The edge is ASGI and stands in front of whichever stack serves, so it is tested in front
+of an application that is neither: the service's own values (`interface/http/edge.py`),
+handed to the platform's stack builder exactly as each stack's `app.py` hands them.
 """
 
 import json
 from collections.abc import Iterator
+from typing import Any
 
 import pytest
-from fastapi import FastAPI, Request
-from fastapi.testclient import TestClient
 from holahost_auth import TokenContext
 from holahost_http import (
-    BodySizeLimitMiddleware,
-    RateLimitMiddleware,
-    RequestIdMiddleware,
-    log_rejection,
+    ASGIApp,
+    Middleware,
+    Receive,
+    RejectionLogger,
+    Scope,
+    Send,
+    edge_stack,
+    send_json,
+    wrap_in_edge,
 )
-from starlette.middleware import Middleware
-from starlette.types import ASGIApp, Receive, Scope, Send
+from holahost_http.testing import AsgiClient, JsonRoutes
 from tests._support.fakes import FakeRateLimiter
-from tests._support.http import register_test_handlers
 
 from application.limits import MAX_UPLOAD_SIZE
 from config.logging import configure_logging
@@ -35,87 +41,73 @@ from interface.http.edge import (
     bucket_for,
 )
 
-# `log_rejection` is what `create_edge_app` wires into all four middleware for the real
-# app; it is imported here because this file assembles the stack by hand, to check the
-# ordering the factory is otherwise responsible for.
-
 _TOKEN = TokenContext(subject="user-123", client_id="cli-1", roles=(), act=None)
 _DOCUMENTS = f"{API_BASE_URL}/documents"
 _HEADERS = {"X-Request-ID": "test-request-id"}
 
 
 class StubAuthMiddleware:
-    """Stands in for `HolahostAuthMiddleware`: same scope key, no JWKS.
+    """Stands in for `HolahostAuthMiddleware`: same keywords, same scope key, no JWKS.
 
     Occupies the real one's slot in the stack so the surrounding order is the real
     order — the alternative, dropping auth from the stack under test, would leave the
     ordering claims untested exactly where they matter.
     """
 
-    def __init__(self, app: ASGIApp, *, accepts: bool = True) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        public_paths: Any = (),
+        on_rejected: RejectionLogger | None = None,
+        accepts: bool = True,
+    ) -> None:
         self.app = app
+        self._public_paths = frozenset(public_paths)
+        self._on_rejected = on_rejected
         self._accepts = accepts
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["path"] == HEALTH_PATH:
+        if scope["path"] in self._public_paths:
             await self.app(scope, receive, send)
             return
         if not self._accepts:
-            log_rejection(scope, outcome="401", detail="stub rejects")
-            await _send_json(scope, receive, send, 401, {"detail": "Unauthorized"})
+            if self._on_rejected is not None:
+                self._on_rejected(scope, outcome="401", detail="stub rejects")
+            await send_json(send, status=401, content={"detail": "Unauthorized"})
             return
         scope.setdefault("state", {})["token"] = _TOKEN
         await self.app(scope, receive, send)
 
 
-async def _send_json(
-    scope: Scope, receive: Receive, send: Send, status: int, body: dict[str, str]
-) -> None:
-    from fastapi.responses import JSONResponse
-
-    await JSONResponse(status_code=status, content=body)(scope, receive, send)
-
-
 def build_app(
     *, accepts_auth: bool = True, rate_limiter: FakeRateLimiter | None = None
-) -> tuple[FastAPI, list[int]]:
-    """The production stack, with auth stubbed. Records bytes that reached the route."""
+) -> tuple[ASGIApp, list[int]]:
+    """The production edge, with auth stubbed. Records bytes that reached the route."""
     read_sizes: list[int] = []
-    app = FastAPI(
-        middleware=[
-            Middleware(
-                RequestIdMiddleware,
-                missing_header_error=MISSING_REQUEST_ID_ERROR,
-                exempt_paths=(HEALTH_PATH,),
-                on_rejected=log_rejection,
-            ),
-            Middleware(
-                BodySizeLimitMiddleware,
-                max_bytes=MAX_REQUEST_BODY_SIZE,
-                reported_limit=REPORTED_UPLOAD_LIMIT,
-                on_rejected=log_rejection,
-            ),
-            Middleware(StubAuthMiddleware, accepts=accepts_auth),
-            Middleware(
-                RateLimitMiddleware,
-                limiter=rate_limiter or FakeRateLimiter(),
-                bucket_for=bucket_for,
-                on_rejected=log_rejection,
-            ),
-        ]
-    )
-    register_test_handlers(app)
+    routes = JsonRoutes()
 
-    @app.post(_DOCUMENTS)
-    async def create(request: Request) -> dict[str, int]:
-        read_sizes.append(len(await request.body()))
+    @routes.post(_DOCUMENTS)
+    def create(scope: Scope, body: bytes) -> dict[str, int]:
+        read_sizes.append(len(body))
         return {"ok": 1}
 
-    @app.get(HEALTH_PATH)
-    def health() -> dict[str, str]:
+    @routes.get(HEALTH_PATH)
+    def health(scope: Scope, body: bytes) -> dict[str, str]:
         return {"status": "ok"}
 
-    return app, read_sizes
+    # The arguments each stack's `app.py` passes, to the builder both stacks' bindings use.
+    stack = edge_stack(
+        authentication=Middleware(
+            StubAuthMiddleware, public_paths=(HEALTH_PATH,), accepts=accepts_auth
+        ),
+        rate_limiter=rate_limiter or FakeRateLimiter(),
+        bucket_for=bucket_for,
+        max_request_body_size=MAX_REQUEST_BODY_SIZE,
+        reported_body_limit=REPORTED_UPLOAD_LIMIT,
+        missing_request_id_error=MISSING_REQUEST_ID_ERROR,
+    )
+    return wrap_in_edge(routes, stack), read_sizes
 
 
 class TestBucketMapping:
@@ -138,7 +130,7 @@ class TestBucketMapping:
 class TestRequestIdRequired:
     def test_missing_request_id_returns_422(self) -> None:
         app, _ = build_app()
-        response = TestClient(app).post(_DOCUMENTS, files={"file": ("a.txt", b"x")})
+        response = AsgiClient(app).post(_DOCUMENTS, files={"file": ("a.txt", b"x")})
 
         assert response.status_code == 422
         body = response.json()
@@ -152,20 +144,20 @@ class TestRequestIdRequired:
         # Both would fail; the transport contract comes first, so a caller that
         # broke it hears about that rather than about its credentials.
         app, _ = build_app(accepts_auth=False)
-        response = TestClient(app).post(_DOCUMENTS, files={"file": ("a.txt", b"x")})
+        response = AsgiClient(app).post(_DOCUMENTS, files={"file": ("a.txt", b"x")})
 
         assert response.status_code == 422
         assert response.json()["error"]["code"] == "MalformedRequestError"
 
     def test_health_is_exempt(self) -> None:
         app, _ = build_app()
-        assert TestClient(app).get(HEALTH_PATH).status_code == 200
+        assert AsgiClient(app).get(HEALTH_PATH).status_code == 200
 
 
 class TestBodyIsNotReadBeforeTheChecks:
     def test_oversized_body_is_refused_unread(self) -> None:
         app, read_sizes = build_app()
-        response = TestClient(app).post(
+        response = AsgiClient(app).post(
             _DOCUMENTS,
             content=b"x" * (MAX_REQUEST_BODY_SIZE + 1),
             headers={**_HEADERS, "Content-Type": "application/octet-stream"},
@@ -183,8 +175,9 @@ class TestBodyIsNotReadBeforeTheChecks:
         assert REPORTED_UPLOAD_LIMIT == MAX_UPLOAD_SIZE < MAX_REQUEST_BODY_SIZE
 
     def test_anonymous_upload_is_refused_without_being_read(self) -> None:
-        """What this layer exists for: `await request.form()` runs ahead of the
-        endpoint's dependencies, so a check written as one would receive an
+        """What this layer exists for: under either stack the framework reads the body
+        before a route can object — FastAPI while it resolves the form, Django before it
+        creates the request — so a check written inside it would receive an
         unauthenticated 50 MiB POST in full before answering 401."""
         app, read_sizes = build_app(accepts_auth=False)
 
@@ -192,7 +185,7 @@ class TestBodyIsNotReadBeforeTheChecks:
             for _ in range(64):
                 yield b"x" * 1024
 
-        response = TestClient(app).post(_DOCUMENTS, content=chunks(), headers=_HEADERS)
+        response = AsgiClient(app).post(_DOCUMENTS, content=chunks(), headers=_HEADERS)
 
         assert response.status_code == 401
         assert read_sizes == []
@@ -204,7 +197,7 @@ class TestBodyIsNotReadBeforeTheChecks:
             for _ in range(64):
                 yield b"x" * 1024
 
-        response = TestClient(app).post(_DOCUMENTS, content=chunks(), headers=_HEADERS)
+        response = AsgiClient(app).post(_DOCUMENTS, content=chunks(), headers=_HEADERS)
 
         assert response.status_code == 429
         assert response.headers["Retry-After"] == "30"
@@ -216,27 +209,27 @@ class TestRateLimitWiring:
     def test_identity_kind_reaches_the_limiter(self) -> None:
         limiter = FakeRateLimiter()
         app, _ = build_app(rate_limiter=limiter)
-        TestClient(app).post(_DOCUMENTS, files={"file": ("a.txt", b"x")}, headers=_HEADERS)
+        AsgiClient(app).post(_DOCUMENTS, files={"file": ("a.txt", b"x")}, headers=_HEADERS)
 
         assert limiter.calls == [("cli-1", "user-123", "ingest", False)]
 
     def test_health_never_reaches_the_limiter(self) -> None:
         limiter = FakeRateLimiter()
         app, _ = build_app(rate_limiter=limiter)
-        TestClient(app).get(HEALTH_PATH)
+        AsgiClient(app).get(HEALTH_PATH)
 
         assert limiter.calls == []
 
 
 class TestRejectionsAreLoggedAtWarning:
-    """Every outcome `log_rejection` can be handed is the caller's own doing — visible,
-    but not the service failing, so `WARNING` rather than `INFO`."""
+    """Every outcome the edge can refuse with is the caller's own doing — visible, but not
+    the service failing, so `WARNING` rather than `INFO`."""
 
     def test_a_refused_request_logs_at_warning(self, capsys: pytest.CaptureFixture[str]) -> None:
         configure_logging()
         app, _ = build_app()
 
-        TestClient(app).post(_DOCUMENTS, files={"file": ("a.txt", b"x")})
+        AsgiClient(app).post(_DOCUMENTS, files={"file": ("a.txt", b"x")})
 
         line = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
         assert line["level"] == "WARNING"

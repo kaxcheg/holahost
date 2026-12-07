@@ -5,9 +5,15 @@ from __future__ import annotations
 import time
 from collections.abc import Sequence
 
-from starlette.datastructures import MutableHeaders
-from starlette.types import ASGIApp, Message, Receive, Scope, Send
-
+from holahost_http.asgi import (
+    ASGIApp,
+    Message,
+    Receive,
+    Scope,
+    Send,
+    request_state,
+    set_response_header,
+)
 from holahost_http.errors import PlatformError, RejectionLogger, send_platform_error
 
 REQUEST_ID_HEADER = "x-request-id"
@@ -16,9 +22,9 @@ REQUEST_ID_HEADER = "x-request-id"
 class RequestIdMiddleware:
     """Records ``X-Request-ID`` (or its absence), starts the request timer, echoes it back.
 
-    Writes into ``scope["state"]``, which is what ``request.state`` reads, so handlers and
-    exception handlers see ``request.state.request_id`` / ``.start_time`` as usual. Never
-    synthesizes a missing header — it only reports what actually arrived.
+    Writes into ``scope["state"]`` — ``request_id`` and ``start_time`` — which is where a
+    route and an exception handler of either web stack read them back. Never synthesizes a
+    missing header — it only reports what actually arrived.
 
     Pass ``missing_header_error`` to also *require* the header. Every real entry path
     attaches it — the platform gateway on staging and prod, the calling tool on dev — so
@@ -34,9 +40,10 @@ class RequestIdMiddleware:
     service's — this library has no taxonomy to draw a "malformed request" error from, so
     a service passes its own.
 
-    Plain ASGI rather than ``BaseHTTPMiddleware``: this is the outermost middleware, so
-    every byte of every upload passes through it, and ``BaseHTTPMiddleware`` would re-plumb
-    the body through anyio memory streams in exchange for reading one header.
+    Plain ASGI rather than a framework's middleware base class: this is the outermost
+    middleware, so every byte of every upload passes through it, and it has to stand in
+    front of both web stacks — a base class would re-plumb the body in exchange for reading
+    one header, and tie the check to the framework it came from.
 
     Args:
         missing_header_error: What to answer with when the header is absent or blank.
@@ -82,7 +89,7 @@ class RequestIdMiddleware:
                 request_id = raw_value.decode("latin-1").strip() or None
                 break
 
-        state = scope.setdefault("state", {})
+        state = request_state(scope)
         state["start_time"] = time.monotonic()
         state["request_id"] = request_id
 
@@ -109,7 +116,7 @@ class RequestIdMiddleware:
 
         async def send_with_request_id(message: Message) -> None:
             if message["type"] == "http.response.start":
-                MutableHeaders(scope=message)["X-Request-ID"] = echoed
+                set_response_header(message, REQUEST_ID_HEADER, echoed)
             await send(message)
 
         await self.app(scope, receive, send_with_request_id)

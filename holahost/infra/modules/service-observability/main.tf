@@ -101,6 +101,6 @@ resource "aws_cloudwatch_log_metric_filter" "rate_limit_failures" {
 # `aws_secretsmanager_secret` in the service's own environment root: a module block calling
 # them would cost what it saved, the recovery window differs per environment anyway, and the
 # one thing centralising them would buy — the `holahost/<env>/<svc>/<name>` convention in a
-# single place — is not on offer, because `scripts/bootstrap.py` builds that same id
+# single place — is not on offer, because a service's `scripts/startup.py` builds that same id
 # independently in Python. Secrets in a module named for observability would only mean the
 # next unrelated resource lands here too.

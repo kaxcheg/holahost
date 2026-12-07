@@ -13,13 +13,13 @@ from contextlib import contextmanager
 from typing import Any
 
 import pytest
-from fastapi.testclient import TestClient
+from holahost_http.testing import AsgiClient
 
 pytestmark = pytest.mark.integration
 
 
 def test_create_search_get_delete_round_trip(
-    client: TestClient, auth_headers: dict[str, str]
+    client: AsgiClient, auth_headers: dict[str, str]
 ) -> None:
     # > MIN_EXTRACTED_TEXT_CHARS (200) — real pipeline, real check, not mocked.
     guidebook_text = (
@@ -57,7 +57,7 @@ def test_create_search_get_delete_round_trip(
     assert get_after_delete.status_code == 404
 
 
-def test_health_is_public_and_ok(client: TestClient) -> None:
+def test_health_is_public_and_ok(client: AsgiClient) -> None:
     response = client.get("/api/rag-documents/health")
 
     assert response.status_code == 200
@@ -65,7 +65,7 @@ def test_health_is_public_and_ok(client: TestClient) -> None:
 
 
 def test_missing_request_id_returns_422_against_the_real_app(
-    client: TestClient, make_token: Callable[..., str]
+    client: AsgiClient, make_token: Callable[..., str]
 ) -> None:
     # test_edge.py proves the rule against a stubbed stack; this proves the real app,
     # with real auth resolved, enforces it too — and enforces it *before* auth: the token
@@ -86,7 +86,7 @@ def test_missing_request_id_returns_422_against_the_real_app(
     assert "X-Request-ID" not in response.text
 
 
-def test_missing_token_returns_401_against_the_real_app(client: TestClient) -> None:
+def test_missing_token_returns_401_against_the_real_app(client: AsgiClient) -> None:
     # holahost-auth answers 401 from middleware, not via fastapi.HTTPException — this is
     # the one test proving the real stack refuses an unauthenticated request, rather than
     # the fakes in test_router.py matching it.
@@ -116,7 +116,7 @@ def _attach(records: list[dict[str, Any]]) -> Iterator[None]:
 
 
 def test_ingest_and_search_report_their_own_cost(
-    client: TestClient, auth_headers: dict[str, str]
+    client: AsgiClient, auth_headers: dict[str, str]
 ) -> None:
     """The `stage_ms` and `top_score` log fields, against the real pipeline.
 

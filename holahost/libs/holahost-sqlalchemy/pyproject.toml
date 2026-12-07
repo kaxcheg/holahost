@@ -1,0 +1,84 @@
+[project]
+name = "holahost-sqlalchemy"
+version = "0.1.0"
+description = "The platform's persistence rules bound to SQLAlchemy and Alembic: engine, unit of work, error translation, row-level security, migrations."
+requires-python = ">=3.12,<4.0"
+readme = "README.md"
+
+[tool.poetry]
+packages = [{ include = "holahost_sqlalchemy" }]
+
+[tool.poetry.dependencies]
+python = ">=3.12,<4.0"
+sqlalchemy = "^2.0"
+# Every service with a schema has migrations, and this stack keeps them with Alembic. The
+# modules that import it (`migrations`, `alembic_env`) are absent from the package's
+# `__init__`, so a serving process never loads it.
+alembic = "^1.14"
+psycopg = { extras = ["binary", "pool"], version = "^3.2" }
+# The rules this library binds to SQLAlchemy. The direction runs one way: holahost-db
+# knows neither persistence stack, which is what keeps the other stack's image free of
+# this one.
+holahost-db = { path = "../holahost-db", develop = true }
+
+[tool.poetry.group.dev.dependencies]
+pytest = "^8.3"
+ruff = "^0.8"
+mypy = "^1.13"
+import-linter = "^2.1"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "S"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "S105", "S106"]
+
+[tool.mypy]
+strict = true
+python_version = "3.12"
+plugins = ["pydantic.mypy"]
+
+[tool.importlinter]
+root_package = "holahost_sqlalchemy"
+# Needed for the contracts below, which name packages outside this one.
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+# The two stacks are peers and neither is built on the other: what they share is in the
+# neutral libraries, and an image is built for one of them.
+name = "The SQLAlchemy binding knows nothing of the Django stack or of a web framework"
+type = "forbidden"
+source_modules = ["holahost_sqlalchemy"]
+forbidden_modules = [
+    "django",
+    "rest_framework",
+    "holahost_django",
+    "fastapi",
+    "starlette",
+    "holahost_fastapi",
+]
+
+[[tool.importlinter.contracts]]
+# Alembic is deploy-time machinery. A serving process imports the package root and the
+# modules below; if one of them reached for Alembic, every request-serving process would
+# load a migration tool it never runs.
+name = "What a serving process imports does not import Alembic"
+type = "forbidden"
+source_modules = [
+    "holahost_sqlalchemy.database",
+    "holahost_sqlalchemy.rls",
+    "holahost_sqlalchemy.translation",
+    "holahost_sqlalchemy.uow",
+]
+forbidden_modules = [
+    "alembic",
+    "holahost_sqlalchemy.alembic_env",
+]
+
+[build-system]
+requires = ["poetry-core>=2.0"]
+build-backend = "poetry.core.masonry.api"

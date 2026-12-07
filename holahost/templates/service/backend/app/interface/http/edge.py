@@ -1,11 +1,11 @@
-"""Everything the shared middleware needs to know about *this* service.
+"""Everything the platform's edge needs to know about *this* service.
 
 `holahost-http` and `holahost-auth` supply the mechanisms — request-id propagation, a
 body-size cap, authentication, a rate limiter — deliberately without opinions about which
 routes they apply to, how big is too big, what a rejection is called on the wire, or how it
 is logged. Those are this service's contract, and they all live here: one module for the
-values and rules the edge is parameterised with, so `app.py` is left holding nothing but
-the wiring.
+values and rules the edge is parameterised with, read by both web stacks, so each stack's
+`app.py` is left holding nothing but the wiring.
 
 `api_base.py` stays separate and minimal: the container healthcheck imports it directly, so
 it must not drag in the application layer to answer "what is my base path".
@@ -37,8 +37,8 @@ MISSING_REQUEST_ID_ERROR = MalformedRequestError()
 The requirement lives in `holahost_http.RequestIdMiddleware` — every intended entry path
 attaches the header unconditionally, so its absence means a caller is misconfigured or
 bypassing the intended path. Which error that violation is answered with is still the
-service's decision, which is why the library takes it as an argument; the status it carries
-is set beside it in `app.py`."""
+service's decision, which is why the library takes it as an argument: the same object from
+either stack's `app.py`, answered with the status the edge is assembled with."""
 
 
 def bucket_for(method: str, path: str) -> str | None:

@@ -8,6 +8,11 @@ SVC := llm-client
 # riding along.
 MAX_IMAGE_MB := 600
 
+# Every web stack the service ships — two, behind one contract; `ci-image` builds an image of
+# each and checks that it carries that stack and nothing of the other. Which stack is deployed
+# is not decided here: it is the value of `ARG WEB_STACK` in the Dockerfile.
+WEB_STACKS := fastapi django
+
 include ../../make/common.mk
 
 .PHONY: validate-registry

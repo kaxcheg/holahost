@@ -53,7 +53,7 @@ def _render() -> str:
 
     # Imported here, not at module scope: `create_app` reads settings on import of its own
     # dependency graph, so the environment has to be in place first.
-    from interface.http.app import create_app
+    from interface.fastapi.app import create_app
 
     # `sort_keys` and a trailing newline so the file is a stable artifact — otherwise a
     # dict-ordering change would show up as a spurious diff and fail CI on nothing.

@@ -63,3 +63,14 @@ retryable one; a repeated `Idempotency-Key` is `409` and does not return the fir
 `Provider` (the registry), `Model` (context and output ceilings, price per million tokens),
 `Budget` (a spend ceiling over a window plus the policy when it is exhausted), `Usage` (the record
 of one call).
+
+## Two web stacks, one contract
+
+The service is served by FastAPI over SQLAlchemy and Alembic, or by Django REST Framework over
+Django ORM and Django's migrations, as equals — the same ports, use case, usage log and published
+schema behind both, so a caller cannot tell which answered. Each has the same parts under the same
+names (`interface/fastapi` and `interface/django`, `infrastructure/db/sqlalchemy` and
+`infrastructure/db/django`, `scripts/bootstrap_fastapi.py` and `scripts/bootstrap_django.py`), and
+what belongs to neither is written once (`interface/http`). An image is built for one (`WEB_STACK`) and carries nothing of the
+other; the stack is chosen once, and its tool migrates the database for its whole life: see
+[the runbook](docs/runbook.md#web-stack).

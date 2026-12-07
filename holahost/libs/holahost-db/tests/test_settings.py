@@ -44,12 +44,15 @@ class TestDsnAssembly:
                 username="app", password=SecretStr("p/ss"), host="postgres", port=5432, db="db"
             )
 
-    def test_the_driver_dialect_is_not_a_per_caller_decision(self) -> None:
+    def test_the_url_names_postgres_and_neither_persistence_stack(self) -> None:
+        # The scheme Postgres itself defines, which the driver takes as it is. A stack
+        # that wants its own spelling — SQLAlchemy names the driver in the scheme — adds it
+        # in its own library, so this URL can be handed to either.
         dsn = postgres_dsn(
             username="app", password=SecretStr("x"), host="h", port=1, db="d"
         ).get_secret_value()
 
-        assert dsn.startswith("postgresql+psycopg://")
+        assert dsn == "postgresql://app:x@h:1/d"
 
 
 class TestTheTwoIdentities:
@@ -74,7 +77,8 @@ class TestTheTwoIdentities:
     def test_a_deploy_entry_point_needs_only_its_own_half(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # `migrations/env.py` and role provisioning construct `SuperuserSettings` alone.
+        # A migration run — either stack's — and role provisioning construct
+        # `SuperuserSettings` alone.
         # If it demanded the app role's fields too, every elevated entry point would have
         # to be handed credentials it has no business holding.
         monkeypatch.delenv("POSTGRES_USER")

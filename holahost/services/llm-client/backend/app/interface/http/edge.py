@@ -42,8 +42,8 @@ MISSING_REQUEST_ID_ERROR = MalformedRequestError()
 The requirement lives in `holahost_http.RequestIdMiddleware` — every intended entry path
 attaches the header unconditionally, so its absence means a caller is misconfigured or
 bypassing the intended path. Which error that violation is answered with is still the
-service's decision, which is why the library takes it as an argument; the status it carries
-is set beside it in `app.py`."""
+service's decision, which is why the library takes it as an argument: the same object from
+either stack's `app.py`, answered with the status the edge is assembled with."""
 
 
 def bucket_for(method: str, path: str) -> str | None:

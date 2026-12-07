@@ -2,18 +2,18 @@
 
 Two declarations and nothing else, which is the point: the machinery around them — the MRO
 walk that answers an unpublished subclass as its published ancestor, the closed vocabulary
-that turns everything else into `500 InternalError` with an empty body, the failure log,
-the header echo Starlette's outermost handler would otherwise drop — belongs to every
-service equally and lives in `holahost_http`. Both are passed to `create_edge_app` as data;
-nothing here wraps the platform's registration, because the function that consumes them
-lives in that same package and a wrapper would only leave and come straight back.
+that turns everything else into `500 InternalError` with an empty body, the failure log —
+belongs to every service equally and lives in `holahost_http`, with a binding to each web
+stack. Both declarations are handed to both stacks as data, the same two objects: to
+`holahost_fastapi.create_edge_app` by `interface/fastapi/app.py` and to
+`holahost_django.service_settings` by `interface/django/app.py`.
 
 `MalformedRequestError` has no row here despite being an error this service answers with:
 `RequestIdMiddleware` produces it before routing, so its status is an argument where the
-stack is assembled (`app.py`), and a row would be a second source for the same number.
+edge is assembled, and a row would be a second source for the same number.
 
-`error_schemas.py` turns this table into the response models the routes declare, so
-`docs/openapi.json` is generated from it and CI diffs any change.
+`docs/openapi.json` publishes this table: `interface/fastapi/error_schemas.py` states it as
+the response models that document is written from, and CI diffs any change.
 """
 
 from __future__ import annotations
@@ -50,7 +50,7 @@ SILENT_500_TYPES: tuple[type[Exception], ...] = (DomainValidationError,)
 
 A domain invariant that reached the interface layer untranslated is a defect either way:
 an unset `field` is internal by definition, and a `field`-carrying one means the use case
-owing it a published error did not produce one. Named rather than left to the bare-`Exception`
-handler, which Starlette binds to `ServerErrorMiddleware` — that one re-raises after
-writing the response, so uvicorn prints an unstructured traceback outside the JSON log and
-outside its scrubbing."""
+owing it a published error did not produce one. Named rather than left to each framework's
+handling of an exception nobody mapped, which under either stack ends in an unstructured
+traceback outside the JSON log and outside its scrubbing — FastAPI's bare-`Exception`
+handler re-raises after writing the response, Django logs the traceback itself."""

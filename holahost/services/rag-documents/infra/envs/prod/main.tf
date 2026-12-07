@@ -16,7 +16,7 @@ module "platform" {
 # Here rather than in a platform module: the resource is five lines, so the `module` block
 # that called it would cost what it saved, and the one thing a module would centralise — the
 # `holahost/<env>/<svc>/<name>` convention — is spelled a second time regardless, in
-# `scripts/bootstrap.py`, which builds the same id in Python to read the value back.
+# `scripts/startup.py`, which builds the same id in Python to read the value back.
 #
 # Value-less by design: no `secret_string`, so no secret material lands in state. The values
 # are filled in once by hand, per the runbook.

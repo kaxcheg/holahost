@@ -5,8 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Protocol, cast
 
-from starlette.types import ASGIApp, Receive, Scope, Send
-
+from holahost_http.asgi import ASGIApp, Receive, Scope, Send
 from holahost_http.errors import (
     RateLimitExceededError,
     RejectionLogger,

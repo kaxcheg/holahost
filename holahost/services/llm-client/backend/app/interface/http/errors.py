@@ -3,17 +3,17 @@
 Two declarations and nothing else, which is the point: the machinery around them — the MRO
 walk that answers an unpublished subclass as its published ancestor, the closed vocabulary
 that turns everything else into `500 InternalError` with empty `details`, the failure log with
-the fields an error carries, the headers it owes, the header echo Starlette's outermost handler
-would otherwise drop — belongs to every service equally and lives in `holahost_http`. Both are
-passed to `create_edge_app` as data; nothing here wraps the platform's registration, because the
-function that consumes them lives in that same package.
+the fields an error carries, the headers it owes — belongs to every service equally and lives
+in `holahost_http`, with a binding to each web stack. Both declarations are handed to both
+stacks as data, the same two objects: to `holahost_fastapi.create_edge_app` by
+`interface/fastapi/app.py` and to `holahost_django.service_settings` by
+`interface/django/app.py`.
 
 An error the middleware answers with before routing has no row here: its status is an
-argument where the stack is assembled (`app.py`), and a row would be a second source for
-the same number.
+argument where the edge is assembled, and a row would be a second source for the same number.
 
-`error_schemas.py` turns this table into the response models the routes declare, so
-`docs/openapi.json` is generated from it and CI diffs any change.
+`docs/openapi.json` publishes this table: `interface/fastapi/error_schemas.py` states it as
+the response models that document is written from, and CI diffs any change.
 """
 
 from __future__ import annotations

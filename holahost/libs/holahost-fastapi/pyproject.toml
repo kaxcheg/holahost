@@ -1,0 +1,84 @@
+[project]
+name = "holahost-fastapi"
+version = "0.1.0"
+description = "The platform's HTTP rules bound to FastAPI: the edge in front of the application, the exception mapping, the caller dependency, the published error schemas."
+requires-python = ">=3.12,<4.0"
+readme = "README.md"
+
+[tool.poetry]
+packages = [{ include = "holahost_fastapi" }]
+
+[tool.poetry.dependencies]
+python = ">=3.12,<4.0"
+fastapi = "^0.115"
+# The rules this library binds to FastAPI. The direction runs one way: neither knows a
+# web framework, which is what keeps the other stack's image free of this one.
+holahost-auth = { path = "../holahost-auth", develop = true }
+holahost-http = { path = "../holahost-http", develop = true }
+
+[tool.poetry.group.dev.dependencies]
+pytest = "^8.3"
+httpx = "^0.28"
+ruff = "^0.8"
+mypy = "^1.13"
+import-linter = "^2.1"
+# For the tests that validate a token end to end, through the edge and into a route.
+pytest-httpserver = "^1.1"
+werkzeug = "^3.1"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "S"]
+
+[tool.ruff.lint.per-file-ignores]
+# pytest's whole assertion idiom is bare `assert`; S101 targets production code
+# where asserts get stripped under `-O`, not test files.
+"tests/*" = ["S101"]
+
+[tool.mypy]
+strict = true
+python_version = "3.12"
+plugins = ["pydantic.mypy"]
+
+[tool.importlinter]
+root_package = "holahost_fastapi"
+# Needed for the contracts below, which name packages outside this one.
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+# The two stacks are peers and neither is built on the other: what they share is in the
+# neutral libraries, and an image is built for one of them.
+name = "The FastAPI binding knows nothing of the Django stack or of an ORM"
+type = "forbidden"
+source_modules = ["holahost_fastapi"]
+forbidden_modules = [
+    "django",
+    "rest_framework",
+    "holahost_django",
+    "sqlalchemy",
+    "alembic",
+    "holahost_sqlalchemy",
+]
+
+[[tool.importlinter.contracts]]
+# The published shapes are data a service's schema is generated from. Kept apart from
+# the request cycle so that importing a model can never register a handler or build an
+# application.
+name = "The published error schemas stand apart from the request cycle"
+type = "forbidden"
+source_modules = ["holahost_fastapi.error_schemas"]
+forbidden_modules = [
+    "fastapi",
+    "starlette",
+    "holahost_fastapi.auth",
+    "holahost_fastapi.edge",
+    "holahost_fastapi.error_handlers",
+    "holahost_fastapi.security",
+]
+
+[build-system]
+requires = ["poetry-core>=2.0"]
+build-backend = "poetry.core.masonry.api"

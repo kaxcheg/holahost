@@ -1,0 +1,97 @@
+[project]
+name = "holahost-django"
+version = "0.1.0"
+description = "The platform's HTTP and persistence rules bound to Django: the edge, the caller, the exception mapping, the unit of work, error translation, row-level security, migrations."
+requires-python = ">=3.12,<4.0"
+readme = "README.md"
+
+[tool.poetry]
+packages = [{ include = "holahost_django" }]
+
+[tool.poetry.dependencies]
+python = ">=3.12,<4.0"
+# The LTS line: a stack that ships to prod is supported for as long as the release it runs on.
+django = "^5.2"
+djangorestframework = "^3.16"
+# The pool extra is what `OPTIONS["pool"]` needs: Django's own connection handling is one
+# connection per thread, and under ASGI every request runs on a thread of its own.
+psycopg = { extras = ["binary", "pool"], version = "^3.2" }
+# The rules this library binds to Django. The direction runs one way: none of the three
+# knows either stack, which is what keeps each stack's image free of the other.
+holahost-auth = { path = "../holahost-auth", develop = true }
+holahost-db = { path = "../holahost-db", develop = true }
+holahost-http = { path = "../holahost-http", develop = true }
+
+[tool.poetry.group.dev.dependencies]
+pytest = "^8.3"
+httpx = "^0.28"
+ruff = "^0.8"
+mypy = "^1.13"
+import-linter = "^2.1"
+django-stubs = "^5.2"
+djangorestframework-stubs = "^3.16"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "S"]
+
+[tool.ruff.lint.per-file-ignores]
+# pytest's whole assertion idiom is bare `assert`; S101 targets production code
+# where asserts get stripped under `-O`, not test files.
+"tests/*" = ["S101", "S105", "S106"]
+
+[tool.mypy]
+strict = true
+python_version = "3.12"
+plugins = ["pydantic.mypy"]
+
+[tool.importlinter]
+root_package = "holahost_django"
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+# The two stacks are peers and neither is built on the other: what they share is in the
+# neutral libraries, and an image is built for one of them.
+name = "The Django binding knows nothing of the FastAPI stack"
+type = "forbidden"
+source_modules = ["holahost_django"]
+forbidden_modules = [
+    "fastapi",
+    "starlette",
+    "holahost_fastapi",
+    "sqlalchemy",
+    "alembic",
+    "holahost_sqlalchemy",
+]
+
+[[tool.importlinter.contracts]]
+# The storage half is what a repository adapter and a migration run import. Neither serves a
+# request, so neither may pull the HTTP half in: a one-off `migrate` container would otherwise
+# need the whole edge importable to run DDL.
+name = "The storage half imports nothing of the HTTP half"
+type = "forbidden"
+source_modules = [
+    "holahost_django.database",
+    "holahost_django.rls",
+    "holahost_django.translation",
+    "holahost_django.uow",
+]
+forbidden_modules = [
+    "holahost_django.auth",
+    "holahost_django.edge",
+    "holahost_django.error_handlers",
+    "holahost_django.fields",
+    "holahost_django.negotiation",
+    "holahost_django.parsers",
+    "holahost_django.urls",
+    "holahost_auth",
+    "holahost_http",
+    "rest_framework",
+]
+
+[build-system]
+requires = ["poetry-core>=2.0"]
+build-backend = "poetry.core.masonry.api"

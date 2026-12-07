@@ -1,7 +1,7 @@
 [project]
 name = "holahost-db"
 version = "0.1.0"
-description = "Shared Postgres access layer for Holahost services: storage error contract, unit of work, settings, provisioning."
+description = "What every Holahost service's persistence shares, for either stack: the storage error contract, the unit-of-work port, settings, provisioning."
 requires-python = ">=3.12,<4.0"
 readme = "README.md"
 
@@ -10,13 +10,12 @@ packages = [{ include = "holahost_db" }]
 
 [tool.poetry.dependencies]
 python = ">=3.12,<4.0"
-sqlalchemy = "^2.0"
+# The driver, and no ORM. The driver is what both persistence stacks reach Postgres with —
+# its error classes are what the storage contract is classified from, and role provisioning
+# speaks through it directly. An ORM declared here would be installed into the image of the
+# stack that does not use it; each has its own library (holahost-sqlalchemy,
+# holahost-django).
 psycopg = { extras = ["binary", "pool"], version = "^3.2" }
-# Only `alembic_support` needs it, and that module is deliberately absent from the
-# package's `__init__`: importing it outside an Alembic run fails, because `alembic.context`
-# exists only while one is in progress. Every service with a schema has migrations, so
-# declaring it here rather than as an extra costs nothing real.
-alembic = "^1.14"
 pydantic-settings = "^2.7"
 
 [tool.poetry.group.dev.dependencies]
@@ -57,7 +56,22 @@ source_modules = [
     "holahost_db.ports",
     "holahost_db.retry",
 ]
-forbidden_modules = ["sqlalchemy", "psycopg", "alembic", "pydantic_settings"]
+forbidden_modules = ["psycopg", "pydantic_settings"]
+
+[[tool.importlinter.contracts]]
+# The platform serves two persistence stacks as equals, and this package is what both are
+# built on. None of these is installed here; the contract says why.
+name = "What both persistence stacks share knows neither of them"
+type = "forbidden"
+source_modules = ["holahost_db"]
+forbidden_modules = [
+    "sqlalchemy",
+    "alembic",
+    "django",
+    "rest_framework",
+    "fastapi",
+    "starlette",
+]
 
 [build-system]
 requires = ["poetry-core>=2.0"]

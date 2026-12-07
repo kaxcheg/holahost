@@ -31,9 +31,10 @@ the allowlist is what makes that structurally impossible."""
 def configure_logging(level: int = logging.INFO) -> None:
     """Install the platform logger and declare this service's own fields.
 
-    Called once by `scripts/bootstrap.py`, before anything logs. Until it runs, only the
-    platform's core fields are accepted — a service field logged too early raises rather
-    than slipping through, which is the safe direction.
+    Called once by the process's entry point — `scripts/bootstrap_fastapi.py` or
+    `scripts/bootstrap_django.py`, whichever stack serves — before anything logs. Until it
+    runs, only the platform's core fields are accepted — a service field logged too early
+    raises rather than slipping through, which is the safe direction.
     """
     _configure_logging(level, extra_fields=SERVICE_LOG_FIELDS)
 

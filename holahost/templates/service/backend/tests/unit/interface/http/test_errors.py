@@ -1,101 +1,82 @@
-"""This service's half of the exception -> envelope mapping.
+"""This service's error contract, with no web framework in sight.
 
-The machinery is `holahost_http.register_error_handlers`' and is tested there: the MRO walk,
-the closed vocabulary, the bare-`Exception` path and its header echo, the log level following
-the status. What is left here is what this service decides — which errors it publishes and
-with what status, and that its own untranslated domain-invariant violation is answered `500`
-rather than reaching Starlette's re-raising handler.
+`ERROR_CONTRACT` and `SILENT_500_TYPES` are handed to both stacks as data, and what an error
+is answered with is decided by `holahost_http.ErrorAnswers` before either framework shapes a
+response. So the table can be held to its statuses here, once, for both: each stack's own
+suite then only has to show that its binding asks the same question
+(`tests/unit/interface/fastapi/test_errors.py`, `tests/unit/interface/django/test_errors.py`).
 """
 
+from __future__ import annotations
+
 import pytest
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
-from holahost_http import InvalidPayloadError, NotFoundError, RequestIdMiddleware
-from tests._support.http import register_test_handlers
+from holahost_http import ErrorAnswers, InvalidPayloadError, NotFoundError, PlatformError, Scope
 
 from config.logging import configure_logging
 from domain.exceptions import DomainValidationError
-from interface.http.errors import ERROR_CONTRACT
+from interface.http.api_base import API_BASE_URL
+from interface.http.errors import ERROR_CONTRACT, SILENT_500_TYPES
 
-_INTERNAL_INVARIANT_MESSAGE = "Total must not be negative (got total=-3)"
-
-
-def _build_app() -> FastAPI:
-    app = FastAPI()
-    app.add_middleware(RequestIdMiddleware)
-    register_test_handlers(app)
-
-    @app.get("/invalid-payload")
-    def invalid_payload() -> None:
-        raise InvalidPayloadError(field="name")
-
-    @app.get("/not-found")
-    def not_found() -> None:
-        raise NotFoundError
-
-    @app.get("/domain-invariant")
-    def domain_invariant() -> None:
-        # What a value object or entity raises when an invariant no caller could have
-        # violated is broken — `field` unset, so nothing upstream translated it.
-        raise DomainValidationError(_INTERNAL_INVARIANT_MESSAGE)
-
-    @app.get("/untranslated-field-error")
-    def untranslated_field_error() -> None:
-        # The other half: the caller's to fix, but the use case did not translate it.
-        raise DomainValidationError("Name must not be empty", field="name")
-
-    return app
+_PUBLISHED: list[tuple[PlatformError, int]] = [
+    (InvalidPayloadError(field="name"), 422),
+    (NotFoundError(), 404),
+]
 
 
-def _client() -> TestClient:
-    # `raise_server_exceptions` stays on, and that is what pins the registration: a type
-    # missing from `SILENT_500_TYPES` still gets the same `500` envelope and log line from the
-    # bare-`Exception` handler, which then re-raises — the traceback outside the JSON log. With
-    # the flag off the re-raise is swallowed and a missing registration passes every check.
-    return TestClient(_build_app())
+def _scope() -> Scope:
+    return {"type": "http", "method": "GET", "path": f"{API_BASE_URL}/things", "state": {}}
+
+
+@pytest.fixture
+def answers() -> ErrorAnswers:
+    # The service's fields declared, as an entry point does: an error reporting a field
+    # outside the allowlist fails while its answer is being built.
+    configure_logging()
+    return ErrorAnswers(ERROR_CONTRACT)
 
 
 class TestTheContract:
-    def test_every_published_error_answers_its_declared_status(self) -> None:
-        """The table decides, so a changed number shows up as a changed test rather than a
-        changed handler."""
-        client = _client()
+    @pytest.mark.parametrize(
+        ("error", "status"), _PUBLISHED, ids=lambda value: type(value).__name__
+    )
+    def test_every_published_error_answers_its_declared_status(
+        self, answers: ErrorAnswers, error: PlatformError, status: int
+    ) -> None:
+        """Spelled out rather than read back from the table, so a changed number shows up as
+        a changed test rather than a changed handler."""
+        answer = answers.platform_error(_scope(), error)
 
-        for path, error in [
-            ("/invalid-payload", InvalidPayloadError),
-            ("/not-found", NotFoundError),
-        ]:
-            response = client.get(path)
-            assert response.status_code == ERROR_CONTRACT[error], path
-            assert response.json()["error"]["code"] == error.__name__, path
+        assert answer.status == status
+        assert answer.content["error"]["code"] == error.code  # type: ignore[index]
 
+    def test_every_row_of_the_table_is_held_to_a_status_here(self) -> None:
+        # A row added without a line above would be published and never pinned.
+        assert {type(error) for error, _ in _PUBLISHED} == set(ERROR_CONTRACT)
 
-class TestDomainValidationErrorIsInternal:
-    """The `SILENT_500_TYPES` wiring. Both halves are a defect: an unset `field` is internal by
-    definition, and a `field`-carrying one that got this far means the use case owing it a
-    published error did not produce one."""
+    def test_an_error_this_service_never_published_is_internal(self, answers: ErrorAnswers) -> None:
+        class Unpublished(PlatformError):
+            pass
 
-    def test_an_invariant_violation_is_500_without_leaking(self) -> None:
-        response = _client().get("/domain-invariant")
+        answer = answers.platform_error(_scope(), Unpublished("total=-3"))
 
-        assert response.status_code == 500
-        assert response.json()["error"] == {
+        # A 500 body carries no internal detail; the reason goes to the log.
+        assert answer.status == 500
+        assert answer.content["error"] == {
             "code": "InternalError",
             "message": "internal error",
             "details": {},
         }
-        assert "total=" not in response.text
 
-    def test_the_reason_reaches_the_log(self, capsys: pytest.CaptureFixture[str]) -> None:
-        # The body carries nothing, so this line is the only place the cause survives.
-        configure_logging()
 
-        _client().get("/domain-invariant")
+class TestWhatIsAnsweredInternalWithoutATraceback:
+    """`SILENT_500_TYPES`: a domain invariant that reached the interface untranslated. Both
+    halves are a defect — an unset `field` is internal by definition, and a `field`-carrying
+    one means the use case owing it a published error did not produce one — and both stacks
+    answer it `500` with the cause in the completion event alone."""
 
-        assert _INTERNAL_INVARIANT_MESSAGE in capsys.readouterr().out
+    def test_the_domain_s_invariant_violation_is_named(self) -> None:
+        assert DomainValidationError in SILENT_500_TYPES
 
-    def test_an_untranslated_field_error_is_also_500_not_a_guessed_4xx(self) -> None:
-        response = _client().get("/untranslated-field-error")
-
-        assert response.status_code == 500
-        assert response.json()["error"]["details"] == {}
+    def test_none_of_them_is_published(self) -> None:
+        # Published and silent at once would be two answers for one exception.
+        assert not set(SILENT_500_TYPES) & set(ERROR_CONTRACT)

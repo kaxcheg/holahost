@@ -4,6 +4,7 @@
 #
 #     SVC := rag-documents
 #     MAX_IMAGE_MB := 900
+#     WEB_STACKS := fastapi django
 #     include ../../make/common.mk
 #
 # and then adds only what is genuinely its own. Everything here is derived from `SVC`: that one
@@ -29,6 +30,27 @@ PYTHON_VERSION := $(shell awk '$$1=="python"{print $$2}' $(REPO_ROOT)/.tool-vers
 DEV_IMAGE ?= $(SVC):dev
 CI_IMAGE ?= $(SVC):ci
 MAX_IMAGE_MB ?= 900
+
+# The platform serves a service from one of two web stacks — `fastapi` (FastAPI over
+# SQLAlchemy) or `django` (Django REST Framework over Django ORM) — and treats them as equals:
+# a service ships either or both, and nothing here prefers one. An image is built for one of
+# them: the Dockerfile's `WEB_STACK` build argument installs that stack's dependencies and
+# bakes the choice into the image.
+#
+# WEB_STACKS is every stack the service ships, and the service says so itself, before the
+# `include` — there is no default, because a default would be the platform choosing. It is
+# what `ci-image` builds, so a stack that is not the deployed one still has an image that
+# builds, carries only its own stack and fits the budget.
+#
+# WEB_STACK is empty unless given, and then no build argument is passed: the value in the
+# service's own Dockerfile decides, the same one the deploy pipeline builds, so a plain
+# `make dev-up` runs what staging runs. Set it to build another: `make dev-up WEB_STACK=<stack>`.
+WEB_STACK ?=
+WEB_STACKS ?=
+WEB_STACK_BUILD_ARG := $(if $(WEB_STACK),--build-arg WEB_STACK=$(WEB_STACK))
+
+# The directory this file is in, for what it runs from beside itself.
+COMMON_MK_DIR := $(dir $(lastword $(MAKEFILE_LIST)))
 
 # One prefix instead of repeating four parts on six recipes. `-f docker-compose.dev.yml` is
 # the dev-only overlay that publishes the app port to the host — it is never synced to an
@@ -85,9 +107,14 @@ openapi-check: ## fail if docs/openapi.json is stale (CI parity)
 # No `up -d postgres` first: `migrate-dev`'s `docker compose run api` creates the network
 # and volumes, starts `postgres` and waits for it to become healthy on its own, through the
 # `api` service's `depends_on: condition: service_healthy`.
-dev-up: ## build, migrate, then start the local stack (creates the backbone network if missing)
+#
+# `WEB_STACK=<stack>` builds that stack's image instead of the one the service's Dockerfile
+# names. It needs a volume of its own: a database is migrated by one stack's tool for its whole
+# life, so against a volume the other stack migrated `migrate-dev` fails on the tables that are
+# there — `make dev-down-v` first.
+dev-up: ## build, migrate, then start the local stack (WEB_STACK=<stack> for a stack other than the deployed one)
 	docker network create backbone 2>/dev/null || true
-	docker build --build-arg PYTHON_VERSION=$(PYTHON_VERSION) -f Dockerfile -t $(DEV_IMAGE) $(REPO_ROOT)
+	docker build --build-arg PYTHON_VERSION=$(PYTHON_VERSION) $(WEB_STACK_BUILD_ARG) -f Dockerfile -t $(DEV_IMAGE) $(REPO_ROOT)
 	$(MAKE) migrate-dev
 	$(DEV_COMPOSE) up -d
 dev-down: ## stop the dev stack
@@ -99,22 +126,26 @@ dev-logs: ## follow stack logs
 
 # ---- Migrations ----------------------------------------------------------------------
 
-# `python -m`, not the bare console script: its shebang breaks once relocated into the
+# `python -m scripts.migrate`, never a migration tool by name: the script runs the tool of the
+# stack the image was built for — Alembic for `fastapi`, Django's migrations for `django`.
+# Naming a tool here would run it in an image built for the other stack, which does not have it.
+#
+# `python -m`, not a bare console script: its shebang breaks once relocated into the
 # runtime image — same fix as the Dockerfile's CMD.
 #
 # Both steps override the container's CMD (bypassing the composition root) and both are
-# ELEVATED: `migrations/env.py` and `scripts/provision_app_role.py` each build their DSN
+# ELEVATED: the migration run and `scripts/provision_app_role.py` each build their DSN
 # from POSTGRES_SUPERUSER/POSTGRES_SUPERUSER_PASSWORD, not the app's own credentials —
 # creating extensions and policies is superuser/owner-only, and the app role must hold
 # neither privilege.
 #
-# Two steps, always in this order: `upgrade head` creates the tables as the superuser that
+# Two steps, always in this order: the migration creates the tables as the superuser that
 # owns them, then provisioning grants the app role plain DML on whatever now exists — so a
 # migration that adds a table is covered by the same run that creates it. Provisioning is
 # also what applies a rotated `db-password`: nothing else in the stack changes the role's
 # password, so a rotation takes effect on the next deploy, not on a bare restart.
-migrate-dev: ## alembic upgrade head + provision the app role, against the compose Postgres
-	$(DEV_COMPOSE) run --rm api python -m alembic upgrade head
+migrate-dev: ## migrate (the image's stack) + provision the app role, against the compose Postgres
+	$(DEV_COMPOSE) run --rm api python -m scripts.migrate
 	$(DEV_COMPOSE) run --rm api python -m scripts.provision_app_role
 
 # The pipelines invoke these commands inline via SSM Run Command, not these targets — they
@@ -142,7 +173,7 @@ define migrate_remote
 	PGPW=$$(aws secretsmanager get-secret-value --secret-id holahost/$(1)/$(SVC)/db-password --query SecretString --output text); \
 	SUPERPW=$$(aws secretsmanager get-secret-value --secret-id holahost/$(1)/$(SVC)/db-superuser-password --query SecretString --output text); \
 	cd /opt/services/$(SVC) && \
-	POSTGRES_SUPERUSER_PASSWORD=$$SUPERPW docker compose --env-file infra/envs/$(1)/.env run --rm -e "POSTGRES_SUPERUSER_PASSWORD=$$SUPERPW" api python -m alembic upgrade head && \
+	POSTGRES_SUPERUSER_PASSWORD=$$SUPERPW docker compose --env-file infra/envs/$(1)/.env run --rm -e "POSTGRES_SUPERUSER_PASSWORD=$$SUPERPW" api python -m scripts.migrate && \
 	POSTGRES_SUPERUSER_PASSWORD=$$SUPERPW docker compose --env-file infra/envs/$(1)/.env run --rm -e "POSTGRES_SUPERUSER_PASSWORD=$$SUPERPW" -e "POSTGRES_PASSWORD=$$PGPW" api python -m scripts.provision_app_role
 endef
 
@@ -170,14 +201,31 @@ ci-local: ## pre-commit + the full test suite + the OpenAPI contract check (no D
 	cd $(REPO_ROOT) && pre-commit run --all-files
 	cd $(BE) && poetry run pytest
 	$(MAKE) openapi-check
-ci-image: ## the CI checks that need Docker: build the image, then the size budget
-	docker build --build-arg PYTHON_VERSION=$(PYTHON_VERSION) -f Dockerfile -t $(CI_IMAGE) $(REPO_ROOT)
-	@size_mb=$$(( $$(docker image inspect $(CI_IMAGE) --format '{{.Size}}') / 1000000 )); \
-	echo "$(CI_IMAGE) is $${size_mb} MB (ceiling $(MAX_IMAGE_MB) MB)"; \
-	if [ "$$size_mb" -gt "$(MAX_IMAGE_MB)" ]; then \
-		echo "image grew past its budget — check .dockerignore and new dependencies"; \
+# Every stack the service ships (`WEB_STACKS`), not only the one it deploys: the other is one
+# changed line away from production, and this is what keeps that line safe to change — its
+# image builds, carries its own stack and nothing of the other, and fits the same budget. A
+# build after the first reuses its layers up to the stack's own dependencies, so it costs
+# little more than those.
+#
+# The stack check runs in the image, where it matters: a checkout installs every stack, so a
+# dependency declared in `main` instead of its stack's group breaks no test — it only ships
+# one stack's packages in the other's image.
+ci-image: ## the CI checks that need Docker: build the image of each web stack, check it carries only that stack, then the size budget
+	@if [ -z "$(strip $(WEB_STACKS))" ]; then \
+		echo "WEB_STACKS is not set — name the web stacks this service ships in its Makefile, before the include (fastapi, django, or both)"; \
 		exit 1; \
 	fi
+	@set -e; for stack in $(WEB_STACKS); do \
+		image="$(CI_IMAGE)-$$stack"; \
+		docker build --build-arg PYTHON_VERSION=$(PYTHON_VERSION) --build-arg WEB_STACK=$$stack -f Dockerfile -t "$$image" $(REPO_ROOT); \
+		docker run --rm -i --entrypoint python "$$image" - "$$stack" < $(COMMON_MK_DIR)image_stack_check.py; \
+		size_mb=$$(( $$(docker image inspect "$$image" --format '{{.Size}}') / 1000000 )); \
+		echo "$$image is $${size_mb} MB (ceiling $(MAX_IMAGE_MB) MB)"; \
+		if [ "$$size_mb" -gt "$(MAX_IMAGE_MB)" ]; then \
+			echo "image grew past its budget — check .dockerignore and new dependencies"; \
+			exit 1; \
+		fi; \
+	done
 # `-backend=false`: validate needs no state and no credentials, which is exactly why CI can
 # run it on a fork PR. It cannot see drift, though — `terraform plan` is what catches that,
 # and the two are a pair rather than alternatives.

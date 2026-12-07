@@ -1,158 +1,105 @@
-"""This service's half of the exception -> envelope mapping.
+"""This service's error contract, with no web framework in sight.
 
-The machinery is `holahost_http.register_error_handlers`' and is tested there: the MRO
-walk, the closed vocabulary, the bare-`Exception` path and its header echo, the log level
-following the status. What is left here is what this service decides — which errors it
-publishes and with what status, and that its own untranslated domain-invariant violation
-is answered `500` rather than reaching Starlette's re-raising handler.
-
-Rate limiting, body size and the request-id requirement are refused before routing and
-never reach these handlers — see `test_edge.py`.
+`ERROR_CONTRACT` and `SILENT_500_TYPES` are handed to both stacks as data, and what an error
+is answered with is decided by `holahost_http.ErrorAnswers` before either framework shapes a
+response. So the table can be held to its statuses here, once, for both: each stack's own
+suite then only has to show that its binding asks the same question
+(`tests/unit/interface/fastapi/test_errors.py`, `tests/unit/interface/django/test_views.py`).
 """
 
+from __future__ import annotations
+
 import pytest
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
-from holahost_http import NotFoundError, RequestIdMiddleware
-from tests._support.http import register_test_handlers
+from holahost_http import ErrorAnswers, InvalidPayloadError, NotFoundError, PlatformError, Scope
 
 from application.exceptions import (
     ApplicationError,
+    DocumentParseError,
+    EmptyDocumentError,
+    ParsedTextTooLargeError,
     TooManyChunksError,
     UnsupportedMediaTypeError,
     UploadTooLargeError,
 )
 from config.logging import configure_logging
 from domain.exceptions import ChunkCountExceededError, DomainValidationError
-from interface.http.errors import ERROR_CONTRACT
+from interface.http.errors import ERROR_CONTRACT, SILENT_500_TYPES
 
-_INTERNAL_INVARIANT_MESSAGE = "Embedding must be L2-normalized (got norm=0.9993)"
-
-
-def _build_app() -> FastAPI:
-    app = FastAPI()
-    app.add_middleware(RequestIdMiddleware)
-    register_test_handlers(app)
-
-    @app.get("/upload-too-large")
-    def upload_too_large() -> None:
-        raise UploadTooLargeError(limit=100, actual=200)
-
-    @app.get("/unsupported-media-type")
-    def unsupported_media_type() -> None:
-        raise UnsupportedMediaTypeError(allowed=("application/pdf",))
-
-    @app.get("/too-many-chunks")
-    def too_many_chunks() -> None:
-        raise TooManyChunksError(limit=500, actual=600)
-
-    @app.get("/not-found")
-    def not_found() -> None:
-        raise NotFoundError
-
-    @app.get("/unmapped")
-    def unmapped() -> None:
-        # No production code constructs one; the handler must still not leak it.
-        raise ApplicationError(_INTERNAL_INVARIANT_MESSAGE)
-
-    @app.get("/domain-invariant")
-    def domain_invariant() -> None:
-        # What a VO/entity raises when an invariant no caller could have violated is
-        # broken — `field` unset, so nothing upstream translated it.
-        raise DomainValidationError(_INTERNAL_INVARIANT_MESSAGE)
-
-    @app.get("/untranslated-field-error")
-    def untranslated_field_error() -> None:
-        # The other half: client-fixable, but the use case forgot to translate it.
-        raise DomainValidationError("DocumentName must not be empty", field="name")
-
-    @app.get("/untranslated-chunk-count")
-    def untranslated_chunk_count() -> None:
-        # The subclass a use case is supposed to catch and turn into TooManyChunksError.
-        raise ChunkCountExceededError(limit=500)
-
-    return app
+_STATUSES: dict[type[PlatformError], int] = {
+    UnsupportedMediaTypeError: 415,
+    InvalidPayloadError: 422,
+    DocumentParseError: 422,
+    UploadTooLargeError: 413,
+    ParsedTextTooLargeError: 422,
+    EmptyDocumentError: 422,
+    TooManyChunksError: 422,
+    NotFoundError: 404,
+}
 
 
-def _client() -> TestClient:
-    return TestClient(_build_app(), raise_server_exceptions=False)
+def _scope() -> Scope:
+    return {"type": "http", "method": "POST", "path": "/api/rag-documents/documents", "state": {}}
+
+
+@pytest.fixture
+def answers() -> ErrorAnswers:
+    # The service's fields declared, as an entry point does: an error reporting a field
+    # outside the allowlist fails while its answer is being built.
+    configure_logging()
+    return ErrorAnswers(ERROR_CONTRACT)
 
 
 class TestTheContract:
-    def test_every_published_error_answers_its_declared_status(self) -> None:
-        """One assertion per row of `ERROR_CONTRACT` that a route here can raise —
-        the point being that the table is what decides, so a changed number shows up
-        as a changed test rather than a changed handler."""
-        client = _client()
+    def test_every_published_error_is_held_to_its_status(self) -> None:
+        """Spelled out rather than read back from the table, so a changed number — or a row
+        added or dropped — shows up as a changed test rather than a changed handler."""
+        assert dict(ERROR_CONTRACT) == _STATUSES
 
-        for path, error in [
-            ("/upload-too-large", UploadTooLargeError),
-            ("/unsupported-media-type", UnsupportedMediaTypeError),
-            ("/too-many-chunks", TooManyChunksError),
-            ("/not-found", NotFoundError),
-        ]:
-            response = client.get(path)
-            assert response.status_code == ERROR_CONTRACT[error], path
-            assert response.json()["error"]["code"] == error.__name__, path
+    def test_a_published_error_answers_as_itself_with_its_details(
+        self, answers: ErrorAnswers
+    ) -> None:
+        answer = answers.platform_error(_scope(), UploadTooLargeError(limit=100, actual=200))
+
+        assert answer.status == 413
+        assert answer.content["error"] == {
+            "code": "UploadTooLargeError",
+            "message": str(UploadTooLargeError(limit=100, actual=200)),
+            "details": {"limit": 100, "actual": 200},
+        }
 
     def test_two_errors_may_share_a_status_and_stay_distinguishable(self) -> None:
         # `TooManyChunksError` and `ParsedTextTooLargeError` are both 422; the identity,
         # not the status, is what a consumer branches on.
-        client = _client()
+        assert ERROR_CONTRACT[TooManyChunksError] == ERROR_CONTRACT[ParsedTextTooLargeError]
 
-        assert client.get("/too-many-chunks").status_code == 422
-        assert client.get("/too-many-chunks").json()["error"]["code"] == "TooManyChunksError"
+    def test_an_error_this_service_never_published_is_internal(self, answers: ErrorAnswers) -> None:
+        class Unpublished(ApplicationError):
+            pass
 
-    def test_details_reach_the_caller(self) -> None:
-        response = _client().get("/upload-too-large")
+        answer = answers.platform_error(_scope(), Unpublished("norm=0.9993"))
 
-        assert response.json()["error"]["details"] == {"limit": 100, "actual": 200}
-
-    def test_an_error_this_service_never_published_is_internal(self) -> None:
         # A 500 body carries no internal detail; the reason goes to the log.
-        response = _client().get("/unmapped")
-
-        assert response.status_code == 500
-        assert response.json()["error"] == {
+        assert answer.status == 500
+        assert answer.content["error"] == {
             "code": "InternalError",
             "message": "internal error",
             "details": {},
         }
-        assert "norm=" not in response.text
 
 
-class TestDomainValidationErrorIsInternal:
-    """This service's `silent_500_types` wiring. Both halves are a defect: an unset
-    `field` is internal by definition, and a `field`-carrying one that got this far means
-    the use case owing it a published error did not produce one."""
+class TestWhatIsAnsweredInternalWithoutATraceback:
+    """`SILENT_500_TYPES`: a domain invariant that reached the interface untranslated. Both
+    halves are a defect — an unset `field` is internal by definition, and a `field`-carrying
+    one means the use case owing it a published error did not produce one — and both stacks
+    answer it `500` with the cause in the completion event alone."""
 
-    def test_an_invariant_violation_maps_to_500_without_leaking(self) -> None:
-        response = _client().get("/domain-invariant")
+    def test_the_domain_s_invariant_violation_is_named(self) -> None:
+        assert DomainValidationError in SILENT_500_TYPES
 
-        assert response.status_code == 500
-        assert response.json()["error"]["details"] == {}
-        assert "norm=" not in response.text
+    def test_naming_the_base_covers_what_a_use_case_should_have_translated(self) -> None:
+        # The subclass a use case is supposed to catch and turn into `TooManyChunksError`.
+        assert issubclass(ChunkCountExceededError, SILENT_500_TYPES)
 
-    def test_the_reason_reaches_the_log(self, capsys: pytest.CaptureFixture[str]) -> None:
-        # The body carries nothing, so this line is the only place the cause survives.
-        configure_logging()
-
-        _client().get("/domain-invariant")
-
-        assert _INTERNAL_INVARIANT_MESSAGE in capsys.readouterr().out
-
-    def test_an_untranslated_field_error_is_also_500_not_a_guessed_4xx(self) -> None:
-        response = _client().get("/untranslated-field-error")
-
-        assert response.status_code == 500
-        assert response.json()["error"]["details"] == {}
-        assert "name" not in response.json()["error"]["message"]
-
-    def test_an_untranslated_subclass_is_covered_by_the_same_registration(self) -> None:
-        # `ChunkCountExceededError` is a `DomainValidationError`; handler lookup walks the
-        # MRO, so registering the base covers it — which is what makes "the use case that
-        # forgot to translate it" a 500 rather than an unhandled crash.
-        response = _client().get("/untranslated-chunk-count")
-
-        assert response.status_code == 500
-        assert response.json()["error"]["code"] == "InternalError"
+    def test_none_of_them_is_published(self) -> None:
+        # Published and silent at once would be two answers for one exception.
+        assert not set(SILENT_500_TYPES) & set(ERROR_CONTRACT)
