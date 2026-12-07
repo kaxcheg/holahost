@@ -2,18 +2,17 @@
 
 Two declarations and nothing else, which is the point: the machinery around them — the MRO
 walk that answers an unpublished subclass as its published ancestor, the closed vocabulary
-that turns everything else into `500 InternalError` with an empty body, the failure log,
-the header echo Starlette's outermost handler would otherwise drop — belongs to every
-service equally and lives in `holahost_http`. Both are passed to `create_edge_app` as data;
-nothing here wraps the platform's registration, because the function that consumes them
-lives in that same package.
+that turns everything else into `500 InternalError` with an empty body, the failure log —
+belongs to every service equally and lives in `holahost_http`, with a binding to each web
+stack. Both declarations are handed to both stacks as data, the same two objects: to
+`holahost_fastapi.create_edge_app` by `interface/fastapi/app.py` and to
+`holahost_django.service_settings` by `interface/django/app.py`.
 
-An error the middleware answers with before routing has no row here: its status is an
-argument where the stack is assembled (`app.py`), and a row would be a second source for
-the same number.
+An error the edge answers with before routing has no row here: its status is an argument
+where the edge is assembled, and a row would be a second source for the same number.
 
-`error_schemas.py` turns this table into the response models the routes declare, so
-`docs/openapi.json` is generated from it and CI diffs any change.
+`docs/openapi.json` publishes this table: `interface/fastapi/error_schemas.py` states it as
+the response models that document is written from, and CI diffs any change.
 """
 
 from __future__ import annotations
@@ -23,8 +22,8 @@ from holahost_http import ErrorContract, InvalidPayloadError, NotFoundError
 from domain.exceptions import DomainValidationError
 
 ERROR_CONTRACT: ErrorContract = {
-    # `InvalidPayloadError` is required: it is what the framework's own request validation
-    # is answered with, and `create_edge_app` refuses a contract without it.
+    # `InvalidPayloadError` is required: it is what a framework's own request validation
+    # is answered with, and both stacks' bindings refuse a contract without it.
     InvalidPayloadError: 422,
     NotFoundError: 404,
 }
@@ -37,8 +36,9 @@ SILENT_500_TYPES: tuple[type[Exception], ...] = (DomainValidationError,)
 
 A domain invariant that reached the interface layer untranslated is a defect either way: an
 unset `field` is internal by definition, and a `field`-carrying one means the use case owing
-it a published error did not produce one. Named rather than left to the bare-`Exception`
-handler, which Starlette binds to `ServerErrorMiddleware` — that one re-raises after writing
-the response, so uvicorn prints an unstructured traceback outside the JSON log and outside
-its scrubbing. Another type joins only for the same reason: it must never reach a caller,
-and its reason must still reach the log."""
+it a published error did not produce one. Named rather than left to each framework's
+handling of an exception nobody mapped, which under either stack ends in an unstructured
+traceback outside the JSON log and outside its scrubbing — FastAPI's bare-`Exception`
+handler re-raises after writing the response, Django logs the traceback itself. Another
+type joins only for the same reason: it must never reach a caller, and its reason must
+still reach the log."""

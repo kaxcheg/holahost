@@ -10,4 +10,9 @@ SVC := rag-documents
 # directory starts riding along, as a `.dockerignore` gap once let happen.
 MAX_IMAGE_MB := 900
 
+# Every web stack the service ships — two, behind one contract; `ci-image` builds an image of
+# each and checks that it carries that stack and nothing of the other. Which stack is deployed
+# is not decided here: it is the value of `ARG WEB_STACK` in the Dockerfile.
+WEB_STACKS := fastapi django
+
 include ../../make/common.mk

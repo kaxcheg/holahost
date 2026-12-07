@@ -1,14 +1,13 @@
 from dataclasses import dataclass
 
 import pytest
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
-from starlette.middleware import Middleware
-from starlette.types import ASGIApp, Receive, Scope, Send
 
+from holahost_http.asgi import ASGIApp, Middleware, Receive, Scope, Send
+from holahost_http.edge_stack import wrap_in_edge
 from holahost_http.errors import RateLimitExceededError
 from holahost_http.in_memory_rate_limiter import InMemoryRateLimiter
 from holahost_http.rate_limit import RateLimiter, RateLimitMiddleware
+from holahost_http.testing import AsgiClient, JsonRoutes
 
 
 @dataclass(frozen=True)
@@ -40,28 +39,33 @@ def bucket_for(method: str, path: str) -> str | None:
     return "ingest" if method == "POST" else "read"
 
 
-def build_app(limiter: RateLimiter, caller: FakeCaller | None = None) -> FastAPI:
-    caller = caller or FakeCaller(subject="u", client_id="c")
-    app = FastAPI(
-        middleware=[
-            Middleware(StubAuthMiddleware, caller=caller),
-            Middleware(RateLimitMiddleware, limiter=limiter, bucket_for=bucket_for),
-        ]
-    )
+def _routes() -> JsonRoutes:
+    routes = JsonRoutes()
 
-    @app.post("/documents")
-    def create() -> dict[str, str]:
+    @routes.post("/documents")
+    def create(scope: Scope, body: bytes) -> dict[str, str]:
         return {"ok": "created"}
 
-    @app.get("/documents")
-    def read() -> dict[str, str]:
+    @routes.get("/documents")
+    def read(scope: Scope, body: bytes) -> dict[str, str]:
         return {"ok": "read"}
 
-    @app.get("/health")
-    def health() -> dict[str, str]:
+    @routes.get("/health")
+    def health(scope: Scope, body: bytes) -> dict[str, str]:
         return {"status": "ok"}
 
-    return app
+    return routes
+
+
+def build_app(limiter: RateLimiter, caller: FakeCaller | None = None) -> ASGIApp:
+    caller = caller or FakeCaller(subject="u", client_id="c")
+    return wrap_in_edge(
+        _routes(),
+        [
+            Middleware(StubAuthMiddleware, caller=caller),
+            Middleware(RateLimitMiddleware, limiter=limiter, bucket_for=bucket_for),
+        ],
+    )
 
 
 def limiter(**caps: int) -> InMemoryRateLimiter:
@@ -77,12 +81,12 @@ def limiter(**caps: int) -> InMemoryRateLimiter:
 
 
 def test_requests_under_the_ceiling_pass() -> None:
-    client = TestClient(build_app(limiter(user_ingest=3)))
+    client = AsgiClient(build_app(limiter(user_ingest=3)))
     assert [client.post("/documents").status_code for _ in range(3)] == [200, 200, 200]
 
 
 def test_request_over_the_ceiling_is_429_with_retry_after() -> None:
-    client = TestClient(build_app(limiter(user_ingest=1)))
+    client = AsgiClient(build_app(limiter(user_ingest=1)))
     client.post("/documents")
     response = client.post("/documents")
     assert response.status_code == 429
@@ -97,14 +101,14 @@ def test_the_error_itself_owes_the_retry_after() -> None:
 
 
 def test_buckets_are_counted_separately() -> None:
-    client = TestClient(build_app(limiter(user_ingest=1, user_read=5)))
+    client = AsgiClient(build_app(limiter(user_ingest=1, user_read=5)))
     client.post("/documents")
     assert client.post("/documents").status_code == 429
     assert client.get("/documents").status_code == 200
 
 
 def test_unlimited_route_is_not_counted() -> None:
-    client = TestClient(build_app(limiter(user_read=1)))
+    client = AsgiClient(build_app(limiter(user_read=1)))
     assert [client.get("/health").status_code for _ in range(5)] == [200] * 5
 
 
@@ -113,11 +117,11 @@ def test_service_and_user_tokens_hit_different_ceilings() -> None:
     for the whole integration; an exchanged token's covers a single user."""
     shared = limiter(user_ingest=1, service_ingest=3)
 
-    service = TestClient(build_app(shared, FakeCaller(subject="svc", client_id="svc")))
+    service = AsgiClient(build_app(shared, FakeCaller(subject="svc", client_id="svc")))
     assert [service.post("/documents").status_code for _ in range(3)] == [200, 200, 200]
     assert service.post("/documents").status_code == 429
 
-    user = TestClient(build_app(shared, FakeCaller(subject="u1", client_id="svc")))
+    user = AsgiClient(build_app(shared, FakeCaller(subject="u1", client_id="svc")))
     assert user.post("/documents").status_code == 200
     assert user.post("/documents").status_code == 429
 
@@ -125,23 +129,19 @@ def test_service_and_user_tokens_hit_different_ceilings() -> None:
 def test_each_user_of_a_client_gets_its_own_counter() -> None:
     shared = limiter(user_ingest=1)
     for subject in ("u1", "u2", "u3"):
-        client = TestClient(build_app(shared, FakeCaller(subject=subject, client_id="c")))
+        client = AsgiClient(build_app(shared, FakeCaller(subject=subject, client_id="c")))
         assert client.post("/documents").status_code == 200
 
 
 def test_limited_route_without_an_authenticated_caller_is_a_wiring_error() -> None:
     """Silently unlimited is the one outcome a limiter must never produce."""
-    app = FastAPI(
-        middleware=[Middleware(RateLimitMiddleware, limiter=limiter(), bucket_for=bucket_for)]
+    app = wrap_in_edge(
+        _routes(),
+        [Middleware(RateLimitMiddleware, limiter=limiter(), bucket_for=bucket_for)],
     )
 
-    @app.post("/documents")
-    def create() -> dict[str, str]:
-        return {"ok": "created"}
-
-    client = TestClient(app, raise_server_exceptions=True)
     with pytest.raises(RuntimeError, match="authentication middleware"):
-        client.post("/documents")
+        AsgiClient(app).post("/documents")
 
 
 def test_limiter_raises_the_port_error_directly() -> None:

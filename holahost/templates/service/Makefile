@@ -8,4 +8,10 @@ SVC := <svc>
 # riding along.
 MAX_IMAGE_MB := 600
 
+# Every web stack the service ships; `ci-image` builds an image of each and checks that it
+# carries that stack and nothing of the other. The template ships both — a service that keeps
+# one names only that one. Which stack is deployed is not decided here: it is the value of
+# `ARG WEB_STACK` in the Dockerfile.
+WEB_STACKS := fastapi django
+
 include ../../make/common.mk

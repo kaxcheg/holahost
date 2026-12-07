@@ -74,7 +74,8 @@ argument) — both real entry paths attach the header unconditionally, so its ab
 a caller is misconfigured or bypassing the intended path. Which error that violation is
 answered with is still the service's decision, which is why the library takes it as an
 argument rather than raising one of its own: this service names the platform's mute
-`MalformedRequestError`, and the status it carries is set beside it in `app.py`.
+`MalformedRequestError` — the same object from either stack's `app.py`, answered with the
+status the edge is assembled with.
 """
 
 

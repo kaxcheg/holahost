@@ -13,13 +13,13 @@ from __future__ import annotations
 import uuid
 
 import pytest
-from fastapi.testclient import TestClient
+from holahost_http.testing import AsgiClient
 
 pytestmark = pytest.mark.integration
 
 
 def test_sentinel_fact_is_retrievable_after_ingest(
-    client: TestClient, auth_headers: dict[str, str]
+    client: AsgiClient, auth_headers: dict[str, str]
 ) -> None:
     sentinel = f"sentinel-fact-{uuid.uuid4().hex}"
     # > MIN_EXTRACTED_TEXT_CHARS (200), same margin as test_app_end_to_end.py's own fixture text.

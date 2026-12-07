@@ -58,7 +58,7 @@ def test_max_input_tokens_is_positive(embedder: FastembedEmbeddingModel) -> None
 
 
 def test_dimension_matches_what_the_schema_stores(embedder: FastembedEmbeddingModel) -> None:
-    """The premise `scripts.bootstrap._assert_embedding_dimension_matches` checks at
+    """The premise `scripts.startup._assert_embedding_dimension_matches` checks at
     startup: the configured model really does produce `EMBEDDING_DIM`-length vectors,
     which is what the `vector(384)` column and `Embedding`'s invariant are built on."""
     assert embedder.dimension() == EMBEDDING_DIM

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta, timezone
 
-from infrastructure.db.sqlalchemy_budget_repo import current_window_start
+from infrastructure.db.sqlalchemy.budget_repo import current_window_start
 
 
 class TestTheWindowStart:

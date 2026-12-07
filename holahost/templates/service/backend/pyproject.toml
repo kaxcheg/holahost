@@ -24,20 +24,42 @@ packages = [
     { include = "interface", from = "app" },
 ]
 
+# What both web stacks share, and nothing of either: the server, the domain's and the
+# adapters' own dependencies, the database driver, and the platform libraries that know no
+# framework. A web framework or an ORM listed here would be installed into the image of the
+# stack that does not use it — `make ci-image` checks each image for exactly that.
 [tool.poetry.dependencies]
 python = ">=3.12,<4.0"
-fastapi = "^0.115"
 uvicorn = {extras = ["standard"], version = "^0.34"}
 pydantic-settings = "^2.7"
 boto3 = "^1.35"
-# Drop the four lines below for a service that stores nothing.
-sqlalchemy = "^2.0"
+# Drop the two lines below for a service that stores nothing.
 psycopg = {extras = ["binary", "pool"], version = "^3.2"}
-alembic = "^1.14"
-holahost-auth = {path = "../../../libs/holahost-auth", develop = true}
 holahost-db = {path = "../../../libs/holahost-db", develop = true}
+holahost-auth = {path = "../../../libs/holahost-auth", develop = true}
 holahost-http = {path = "../../../libs/holahost-http", develop = true}
 holahost-observability = {path = "../../../libs/holahost-observability", develop = true}
+
+# The service's two web stacks, each a group of its own, named as `WEB_STACK` names them.
+# They are equals behind the same ports and the same published contract, and an image is
+# built for one: the Dockerfile installs `--only main,<WEB_STACK>`, so each image carries
+# its own stack and nothing of the other. Neither is `optional`: a plain `poetry install` —
+# every contributor's and CI's — takes both, since the gates and the test suites cover both.
+
+# FastAPI over SQLAlchemy, with Alembic's migrations.
+[tool.poetry.group.fastapi.dependencies]
+fastapi = "^0.115"
+# Drop the three lines below for a service that stores nothing.
+sqlalchemy = "^2.0"
+alembic = "^1.14"
+holahost-sqlalchemy = {path = "../../../libs/holahost-sqlalchemy", develop = true}
+holahost-fastapi = {path = "../../../libs/holahost-fastapi", develop = true}
+
+# Django REST Framework over Django ORM, with Django's migrations.
+[tool.poetry.group.django.dependencies]
+django = "^5.2"
+djangorestframework = "^3.16"
+holahost-django = {path = "../../../libs/holahost-django", develop = true}
 
 [tool.poetry.group.dev.dependencies]
 pytest = "^8.3"
@@ -47,6 +69,8 @@ import-linter = "^2.1"
 testcontainers = {extras = ["postgres"], version = "^4.9"}
 boto3-stubs = {extras = ["secretsmanager"], version = "^1.35"}
 httpx = "^0.28"
+django-stubs = "^5.2"
+djangorestframework-stubs = "^3.16"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -81,6 +105,10 @@ select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "S"]
 # loading adapter with fake secret literals, which read identically to a real leak
 # to that checker.
 "tests/*" = ["S101", "S105", "S106", "S107"]
+# Django's migrations are written in Django's own form, which is what `makemigrations`
+# emits and what every Django reader expects: `dependencies` and `operations` as class-level
+# lists, which RUF012 would have as tuples.
+"app/infrastructure/db/django/migrations/*" = ["RUF012"]
 
 [tool.mypy]
 strict = true
@@ -108,6 +136,9 @@ explicit_package_bases = true
 # domain/application/infrastructure/interface. `scripts/`, the composition root,
 # stays outside the contract entirely.
 root_packages = ["domain", "application", "infrastructure", "config", "interface"]
+# For the contracts below that name third-party packages: one is invisible to
+# import-linter unless it is asked to look.
+include_external_packages = true
 
 [[tool.importlinter.contracts]]
 name = "Layered architecture"
@@ -117,6 +148,73 @@ layers = [
     "infrastructure",
     "application",
     "domain",
+]
+
+# The service is served by two web stacks, as equals. The three contracts below are what
+# keeps them so: everything both read is free of both, and neither reaches into the other.
+# An image carries one stack, so a broken contract is an import that fails in production —
+# in whichever image nobody happened to start.
+#
+# They grow with the service, and that is the one thing to remember about them. Storage is
+# covered whole — a repository added to `infrastructure/db/sqlalchemy/` or `.../db/django/`
+# is already its stack's — but an adapter of a stack that lives elsewhere is listed by hand,
+# under its own stack's sources and the other's forbidden modules, and a new infrastructure
+# package neither stack owns joins the first contract's sources.
+
+[[tool.importlinter.contracts]]
+name = "What both web stacks share imports neither"
+type = "forbidden"
+source_modules = [
+    "domain",
+    "application",
+    "config",
+    "interface.http",
+]
+forbidden_modules = [
+    "fastapi",
+    "starlette",
+    "sqlalchemy",
+    "alembic",
+    "holahost_fastapi",
+    "holahost_sqlalchemy",
+    "interface.fastapi",
+    "django",
+    "rest_framework",
+    "holahost_django",
+    "interface.django",
+]
+
+[[tool.importlinter.contracts]]
+name = "The FastAPI stack imports nothing of the Django stack"
+type = "forbidden"
+source_modules = [
+    "interface.fastapi",
+    "infrastructure.db.sqlalchemy",
+]
+forbidden_modules = [
+    "django",
+    "rest_framework",
+    "holahost_django",
+    "interface.django",
+    "infrastructure.db.django",
+]
+
+[[tool.importlinter.contracts]]
+name = "The Django stack imports nothing of the FastAPI stack"
+type = "forbidden"
+source_modules = [
+    "interface.django",
+    "infrastructure.db.django",
+]
+forbidden_modules = [
+    "fastapi",
+    "starlette",
+    "sqlalchemy",
+    "alembic",
+    "holahost_fastapi",
+    "holahost_sqlalchemy",
+    "interface.fastapi",
+    "infrastructure.db.sqlalchemy",
 ]
 
 [build-system]

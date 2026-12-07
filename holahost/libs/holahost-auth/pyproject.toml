@@ -13,19 +13,23 @@ python = ">=3.12,<4.0"
 pyjwt = { extras = ["crypto"], version = "^2.13" }
 # `AuthConfig` loads itself from the environment: the five variables it declares are a
 # platform contract, not a per-service choice, so the declaration belongs with the
-# validator that consumes them. pydantic itself already arrives with fastapi below.
+# validator that consumes them.
 pydantic-settings = "^2.7"
-fastapi = "^0.115"
-# For the shared error/rejection contract only (RejectionLogger). The dependency
-# runs http -> auth and never back: holahost-http knows nothing about tokens, and
-# describes the caller it rate-limits by a structural protocol instead.
+# No web framework: the middleware is ASGI and serves both web stacks. How a route gets
+# its caller is each stack's own idiom and lives in its library (holahost-fastapi,
+# holahost-django).
+#
+# For the ASGI types and the rejection contract (RejectionLogger). The dependency runs
+# http -> auth and never back: holahost-http knows nothing about tokens, and describes
+# the caller it rate-limits by a structural protocol instead.
 holahost-http = { path = "../holahost-http", develop = true }
 
 [tool.poetry.group.dev.dependencies]
 pytest = "^8.3"
 pytest-httpserver = "^1.1"
 werkzeug = "^3.1"
-httpx = "^0.27"
+# For `holahost_http.testing`, which the middleware's tests are driven with.
+httpx = "^0.28"
 ruff = "^0.8"
 mypy = "^1.13"
 import-linter = "^2.1"
@@ -51,6 +55,9 @@ plugins = ["pydantic.mypy"]
 
 [tool.importlinter]
 root_package = "holahost_auth"
+# For the contract below that names third-party packages: one is invisible to
+# import-linter unless it is asked to look.
+include_external_packages = true
 
 [[tool.importlinter.contracts]]
 name = "Leaf modules stay dependency-free"
@@ -62,12 +69,19 @@ modules = [
 ]
 
 [[tool.importlinter.contracts]]
-# The FastAPI dependency reads what the middleware stored; the middleware must never
-# reach back for it. One validation path, and this is what keeps it that way.
-name = "Validation flows middleware -> dependency, never back"
+# The platform serves two web stacks as equals, and authentication is the same code in
+# front of both. None of these is installed here; the contract says why.
+name = "Authentication knows neither web stack"
 type = "forbidden"
-source_modules = ["holahost_auth.middleware"]
-forbidden_modules = ["holahost_auth.dependency"]
+source_modules = ["holahost_auth"]
+forbidden_modules = [
+    "fastapi",
+    "starlette",
+    "django",
+    "rest_framework",
+    "sqlalchemy",
+    "alembic",
+]
 
 [build-system]
 requires = ["poetry-core>=2.0"]

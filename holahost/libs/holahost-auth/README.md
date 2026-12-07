@@ -4,6 +4,12 @@ Offline JWT validation for Holahost services. One shared library rather than a c
 this is a security check, and N implementations of it drift. Consumed as a
 [path dependency](../../README.md#shared-libraries).
 
+It knows neither of the platform's two web stacks: the validation is ASGI middleware, in front
+of whichever framework serves, and an import contract (`pyproject.toml`) keeps FastAPI, Django
+and their ORMs out of it. How a route reads the caller back is each stack's binding —
+`current_token` in [`holahost-fastapi`](../holahost-fastapi/README.md) and in
+[`holahost-django`](../holahost-django/README.md), the same name for the same role.
+
 ## What it does
 
 Implements the platform's offline JWT-validation procedure: scheme check, parse, `alg` pinning
@@ -19,49 +25,60 @@ entirely the consuming endpoint's job, never this library's.
 
 ## Usage
 
+The service describes the middleware and hands it to its stack's `create_edge_app`, which decides
+where it sits in the platform's edge — the same lines under either stack:
+
 ```python
-from typing import Annotated
+from holahost_auth import AuthConfig, HolahostAuthMiddleware
+from holahost_http import Middleware
 
-from fastapi import Depends, FastAPI
-from starlette.middleware import Middleware
-
-from holahost_auth import AuthConfig, HolahostAuthMiddleware, TokenContext, current_token
-
-app = FastAPI(
-    middleware=[
-        Middleware(
-            HolahostAuthMiddleware,
-            config=AuthConfig(),  # reads its own five variables — see Configuration
-            public_paths=("/api/rag-documents/health",),
-        )
-    ]
+authentication = Middleware(
+    HolahostAuthMiddleware,
+    config=AuthConfig(),  # reads its own five variables — see Configuration
+    public_paths=("/api/rag-documents/health",),  # no token required
 )
-
-
-@app.get("/api/rag-documents/documents/{document_id}")
-def get_document(document_id: str, ctx: Annotated[TokenContext, Depends(current_token)]) -> dict:
-    ...  # ctx.subject / ctx.client_id / ctx.roles / ctx.act are available here
-
-
-@app.get("/api/rag-documents/health")
-def health() -> dict:
-    return {"status": "ok"}  # listed in public_paths — no token required
 ```
 
-Two pieces, one validation path:
+A route then reads the caller back through its stack's binding:
+
+```python
+# FastAPI
+from holahost_fastapi import current_token
+
+@router.get("/documents/{document_id}")
+def get_document(document_id: str, ctx: Annotated[TokenContext, Depends(current_token)]) -> ...:
+    ...  # ctx.subject / ctx.client_id / ctx.roles / ctx.act are available here
+```
+
+```python
+# Django REST Framework
+from holahost_django.auth import current_token
+
+class DocumentView(APIView):
+    def get(self, request: Request, document_id: str) -> Response:
+        ctx = current_token(request)
+        ...
+```
+
+Three pieces, one validation path:
 
 - **`HolahostAuthMiddleware`** validates the token *before routing* and stores the result at
-  `scope["state"]["token"]`. Add it once, at the composition root; the JWKS client it builds is
+  `scope["state"]["token"]`. Built once, at the composition root; the JWKS client it builds is
   safe to reuse for the process's lifetime.
-- **`current_token`** is a plain FastAPI dependency that reads what the middleware stored. It never
-  validates. On a route the middleware did not cover it raises `RuntimeError` — a wiring defect,
-  which must not be reported to the caller as `401`.
+- **`validated_token(scope)`** reads what the middleware stored, from the ASGI scope — the one
+  description of a request both frameworks have. It never validates. On a route the middleware did
+  not cover it raises `RuntimeError` — a wiring defect, which must not be reported to the caller
+  as `401`. `token_in_scope(scope)` is the same read answering `None` instead, for code that runs
+  on public paths too.
+- **`current_token`**, in each binding, is `validated_token` in its framework's idiom: a FastAPI
+  dependency, a function of a Django request.
 
-### Why validation is middleware and not a dependency
+### Why validation is middleware and not written inside the framework
 
-The same reason every edge check is — a framework reads the request body before resolving an
-endpoint's dependencies, so `Depends(auth)` answers `401` only after the whole upload has been
-received. See [`holahost-http`](../holahost-http/README.md#why-these-live-in-a-library-and-not-in-a-service).
+The same reason every edge check is — a framework reads the request body before the code a service
+writes in it gets to object, so authentication written there answers `401` only after the whole
+upload has been received. See
+[`holahost-http`](../holahost-http/README.md#why-these-live-in-a-library-and-not-in-a-service).
 
 Exclusions are explicit (`public_paths`) rather than structural, because middleware wraps the whole
 app: there is no "router this isn't declared under" to opt out by.
@@ -72,7 +89,7 @@ One object, not two. `AuthConfig` is both the shape of the environment and what 
 validator wants, and it loads itself:
 
 ```python
-# app/interface/http/dependencies.py
+# app/interface/http/singletons.py — read by both stacks
 from holahost_auth import AuthConfig
 
 
@@ -119,10 +136,10 @@ AuthConfig(
 
 ## Errors
 
-The middleware answers both failures itself and registers nothing on the app. It has to: an
-exception raised in middleware never reaches `@app.exception_handler` — those are bound to
-Starlette's `ExceptionMiddleware`, which sits *inside* the user-middleware stack — so it would
-surface as a `500`. A consuming service therefore registers no handler for either type below.
+The middleware answers both failures itself and registers nothing on the application. It has to:
+it runs outside the framework, so an exception raised in it never reaches the framework's own
+exception mapping — FastAPI's handlers, DRF's exception handler — and would surface as a `500`. A
+consuming service therefore maps neither type below, under either stack.
 
 Neither response body carries a reason. Pass `on_rejected` (a `holahost_http.RejectionLogger`) to
 receive the cause and the request scope, and write the service's own log line for the refusal —

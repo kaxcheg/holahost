@@ -15,13 +15,13 @@ from collections.abc import Mapping
 from typing import Any
 
 from holahost_observability import CORE_LOG_FIELDS, OP_COMPLETED, log_event
-from starlette.requests import Request
-from starlette.types import Scope
+
+from holahost_http.asgi import STATE_KEY, Scope, request_state
 
 _LOG_FIELDS = "log_fields"
 
 
-def add_log_fields(request: Request, **fields: object) -> None:
+def add_log_fields(scope: Scope, **fields: object) -> None:
     """Attach fields to this request's completion event, whichever handler ends up writing it.
 
     For what a route knows before its use case runs — the model a caller asked for — and an
@@ -29,24 +29,27 @@ def add_log_fields(request: Request, **fields: object) -> None:
     handlers merge these into the line they write. The names have to be in the service's
     log-field allowlist.
 
+    ``scope`` is the request's ASGI scope — ``request.scope`` under either web stack — which is
+    what makes one route body serve both.
+
     Raises:
         ValueError: a name is one of the platform's core fields, which only the platform writes.
     """
     core = sorted(CORE_LOG_FIELDS.intersection(fields))
     if core:
         raise ValueError(f"add_log_fields: {core} are core fields of the completion event")
-    current: dict[str, object] = getattr(request.state, _LOG_FIELDS, {})
-    setattr(request.state, _LOG_FIELDS, {**current, **fields})
+    state = request_state(scope)
+    state[_LOG_FIELDS] = {**state.get(_LOG_FIELDS, {}), **fields}
 
 
-def request_log_fields(request: Request) -> Mapping[str, object]:
+def request_log_fields(scope: Scope) -> Mapping[str, object]:
     """What the route attached with ``add_log_fields``; empty when it attached nothing."""
-    fields: Mapping[str, object] = getattr(request.state, _LOG_FIELDS, {})
+    fields: Mapping[str, object] = scope.get(STATE_KEY, {}).get(_LOG_FIELDS, {})
     return fields
 
 
 def log_completion(
-    request: Request,
+    scope: Scope,
     *,
     outcome: str,
     level: int = logging.INFO,
@@ -61,28 +64,14 @@ def log_completion(
     on a clash. A service field named like a core one is dropped rather than allowed to fail the
     call: in an exception handler that failure would turn the answer into a traceback.
     """
-    token = getattr(request.state, "token", None)
-    start = getattr(request.state, "start_time", None)
     # `Any`, not `object`: splatting `object` values past `log_event`'s `level: int` does not
     # type-check.
     service: dict[str, Any] = {
         name: value
-        for name, value in {**request_log_fields(request), **(fields or {})}.items()
+        for name, value in {**request_log_fields(scope), **(fields or {})}.items()
         if name not in CORE_LOG_FIELDS
     }
-    log_event(
-        OP_COMPLETED,
-        level=level,
-        route=f"{request.method} {request.url.path}",
-        outcome=outcome,
-        duration_ms=(time.monotonic() - start) * 1000 if start is not None else 0.0,
-        request_id=getattr(request.state, "request_id", None),
-        client_id=getattr(token, "client_id", None),
-        sub=getattr(token, "subject", None),
-        # Server-side only. Passed raw — the scrubber runs at the sink.
-        error_reason=error_reason,
-        **service,
-    )
+    _log(scope, outcome=outcome, level=level, error_reason=error_reason, service=service)
 
 
 def log_rejection(scope: Scope, *, outcome: str, detail: str | None = None) -> None:
@@ -95,15 +84,30 @@ def log_rejection(scope: Scope, *, outcome: str, detail: str | None = None) -> N
     Nothing about the event is service-specific — the field allowlist is process state
     ``configure_logging`` sets — so the logger is imported here rather than passed in.
     """
-    state = scope.get("state", {})
+    # WARNING, flat: every outcome this can be handed — a missing header, bad credentials, an
+    # over-quota caller, an over-sized body — is the caller's doing and none reaches 5xx.
+    _log(scope, outcome=outcome, level=logging.WARNING, error_reason=detail, service={})
+
+
+def _log(
+    scope: Scope,
+    *,
+    outcome: str,
+    level: int,
+    error_reason: str | None,
+    service: Mapping[str, Any],
+) -> None:
+    """The completion event's core, read from what the edge left in ``scope["state"]``.
+
+    One assembly for a refusal before routing and for a request that reached a route, so the
+    two cannot come to disagree about what a core field is.
+    """
+    state = scope.get(STATE_KEY, {})
     start = state.get("start_time")
     token = state.get("token")
     log_event(
         OP_COMPLETED,
-        # WARNING, flat: every outcome this can be handed — a missing header, bad
-        # credentials, an over-quota caller, an over-sized body — is the caller's doing and
-        # none reaches 5xx.
-        level=logging.WARNING,
+        level=level,
         route=f"{scope['method']} {scope['path']}",
         outcome=outcome,
         duration_ms=(time.monotonic() - start) * 1000 if start is not None else 0.0,
@@ -111,5 +115,6 @@ def log_rejection(scope: Scope, *, outcome: str, detail: str | None = None) -> N
         client_id=getattr(token, "client_id", None),
         sub=getattr(token, "subject", None),
         # Server-side only. Passed raw — the scrubber runs at the sink.
-        error_reason=detail,
+        error_reason=error_reason,
+        **service,
     )

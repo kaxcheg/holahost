@@ -73,13 +73,24 @@ service is an index, not a file store.
   turns id enumeration into reconnaissance.
 - **Replace is one atomic operation.** Assembled by the caller from delete + create it would leave a
   window with no document, lose data if the second call failed, and change the id.
+- **Two web stacks, one contract.** The service is served by FastAPI over SQLAlchemy and Alembic, or
+  by Django REST Framework over Django ORM and Django's migrations, as equals — the same ports, use
+  cases, database and published schema behind both, so a caller cannot tell which answered. Each has
+  the same parts under the same names (`interface/fastapi` and `interface/django`,
+  `infrastructure/db/sqlalchemy` and `infrastructure/db/django`, `scripts/bootstrap_fastapi.py`
+  and `scripts/bootstrap_django.py`), and what belongs to neither is written once
+  (`interface/http`).
+  An image is built for one (`WEB_STACK`) and carries nothing of the other; the stack is chosen
+  once, and its tool migrates the database for its whole life: see
+  [the runbook](docs/runbook.md#web-stack).
 
 ## Running it locally
 
 ```bash
-make dev-up      # build, migrate, start the app and its Postgres
+make dev-up      # build, migrate, start the app and its Postgres — on the stack the Dockerfile names
+make dev-up WEB_STACK=django   # the same, on a stack named here: fastapi or django
 make dev-logs
-make dev-down-v  # stop and wipe volumes
+make dev-down-v  # stop and wipe volumes — needed before `dev-up` on the other stack
 ```
 
 Configuration comes from `infra/envs/dev/.env`, a local copy of the committed `.env.example`.

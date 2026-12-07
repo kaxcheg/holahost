@@ -485,7 +485,11 @@ the caller — nginx on staging and prod, a CLI tool on dev.
 ### 3.2 Code architecture
 
 Clean architecture, with the layers and the `import-linter` contract shared platform-wide (framework
-specification, "Reusable shared entities").
+specification, "Reusable shared entities"). The interface and storage adapters exist twice, once per
+web stack — FastAPI over SQLAlchemy, and Django REST Framework over Django ORM — behind the same
+ports, as equals: each stack has the same parts under the same names, what belongs to neither is
+written once, and `import-linter` contracts keep the two apart (ADR B-15; framework specification,
+"Two web stacks behind one contract").
 
 ```
 backend/
@@ -504,10 +508,22 @@ backend/
       exceptions/
     infrastructure/
       providers/            # provider adapters over langchain models
-      db/                   # SQLAlchemy Core, repositories, migrations; the engine and UoW come from holahost-db
+      db/                   # the storage, once per stack: two folders of one shape; the pool and
+                            # the UoW come from holahost-sqlalchemy and holahost-django
+        sqlalchemy/         # SQLAlchemy Core: the table, the repositories, Alembic's migrations
+        django/             # Django ORM: the model, the repositories, Django's migrations
     interface/
-      http/                 # FastAPI: the router, the schemas, the error contract, the edge's values
-    scripts/                # the composition root
+      http/                 # what both stacks share, with no framework in it: the base path, the
+                            # edge's values, the error contract, the process-wide singletons, what
+                            # the route does once its request is parsed
+      fastapi/              # the FastAPI binding: the router, the schemas, the published error
+                            # models, and the composition of the SQLAlchemy-side adapters
+      django/               # the Django REST Framework binding: the view, serializers, URL
+                            # patterns, and the composition of the Django-side adapters
+    scripts/                # the composition root: an entry point per web stack
+                            # (bootstrap_fastapi, bootstrap_django), each migration tool's command
+                            # line (alembic_manage, django_manage), and the two commands that name
+                            # no stack — the ASGI target and the migration step
 ```
 
 Retries, model selection, failover and the budget check are orchestration, so they live in the use
@@ -544,10 +560,11 @@ Its errors are read by the SDK's types:
 | anything else raised by the call | `ProviderRejectedRequestError` without a status: a response the integration could not read, or a call built wrong |
 
 There are no `infrastructure/auth/` or `interface/http/middleware/` directories: `holahost-auth`
-hands over a ready-made middleware and `current_token`, so there is nothing to adapt, and the edge's
-middleware and their order are assembled by `holahost_http.create_edge_app`. The service declares the
-values — the limit's buckets, the body ceiling, the error for a missing `X-Request-ID`, its own error
-contract — but not the sequence (§8.1).
+hands over a ready-made middleware, each stack's binding hands a route its caller (`current_token`),
+so there is nothing to adapt, and the edge's middleware and their order are the platform's
+(`holahost_http.edge_stack`), put in front of the application by each stack's `create_edge_app`. The
+service declares the values — the limit's buckets, the body ceiling, the error for a missing
+`X-Request-ID`, its own error contract — once, in `interface/http/`, and not the sequence (§8.1).
 
 ### 3.3 Domain modelling
 
@@ -563,12 +580,12 @@ models is configuration, not persistent state (§3.6).
 | Layer | Choice |
 |---|---|
 | Language | Python 3.12 |
-| HTTP | FastAPI + uvicorn, with **synchronous** `def` endpoints (ADR B-7) |
+| HTTP | FastAPI + uvicorn, with **synchronous** `def` endpoints (ADR B-7); or Django REST Framework on Django's ASGI handler under the same uvicorn, with a synchronous view (ADR B-15) |
 | Provider client | the `langchain` stack: the providers' chat models (`langchain_anthropic` and the like) behind a port |
 | Database | Postgres 16, a container in the service's compose project |
-| Database access | SQLAlchemy Core 2.0 over `psycopg[binary,pool]`; no ORM |
-| Migrations | Alembic |
-| Validation | Pydantic v2 |
+| Database access | SQLAlchemy Core 2.0 over `psycopg[binary,pool]`, no ORM; or Django ORM 5.2 over the same driver and its pool, with a model that is a row rather than an entity (ADR B-15) |
+| Migrations | Alembic; or Django's migrations. Every schema change is written for both and declared as a pair, and the two build the same catalog (§6) |
+| Validation | Pydantic v2, strict and refusing unknown fields; on the Django stack, DRF serializers over the platform's strict fields, refusing the same bodies for the same `details.field` |
 | Authorization | the shared `holahost-auth` library |
 | Tests | pytest, with fakes for the ports; no test ever reaches a real provider |
 | Logs | structured JSON on stdout, with a field allowlist |
@@ -1044,7 +1061,10 @@ extension E-5, and it is switched on from a measurement rather than in advance.
 | A call that produced no confirmed usage | nothing: no row, no counter |
 | Accepting and completing a request with an idempotency key | no database access — the key's state is in process memory |
 
-Migrations are Alembic, with file names `YYYYMMDD_HHMM_<slug>.py`.
+Every schema change is a migration of each stack's tool, each in its stack's folder of
+`infrastructure/db/`: an Alembic revision under `sqlalchemy/migrations/versions/`, with file names
+`YYYYMMDD_HHMM_<slug>.py`, and a Django migration under `django/migrations/`. A database is migrated by one of
+the two tools for its whole life (framework specification, "Two web stacks behind one contract").
 
 ---
 
@@ -1061,7 +1081,7 @@ Migrations are Alembic, with file names `YYYYMMDD_HHMM_<slug>.py`.
 | Format | `application/json` |
 | Time | ISO 8601 in UTC |
 | Error envelope | `{ "error": { "code": "...", "message": "...", "details": { ... } } }` from `holahost-http`. `code` is the error class's name; `message` is on the wire but is not in the published schema |
-| Schema | `docs/openapi.json` is generated from the application and committed; CI regenerates it and compares by diff (`make openapi-check`). The security scheme is declared by `holahost_http.bearer_scheme` — it declares but does not enforce: authentication answered long before dependencies were resolved |
+| Schema | `docs/openapi.json` is one document for both web stacks. It is generated from the FastAPI stack's route declarations (`scripts/dump_openapi.py`) and committed; CI regenerates it and compares by diff (`make openapi-check`), and the Django stack is held to it by the parity suite (Stage 12, "Two web stacks"). The security scheme is declared by `holahost_fastapi.bearer_scheme` — it declares but does not enforce: authentication answered long before a route was reached |
 
 ### 7.1 The endpoints
 
@@ -1156,8 +1176,8 @@ divergence would surface at the caller. The classes are already named correctly 
 those same ones are listed here.
 
 The status is a projection of the identity, not a separate fact: the "error → status" table lives as a
-single declaration in the code (`interface/http/errors.py`) and is passed into `create_edge_app` as
-data.
+single declaration in the code (`interface/http/errors.py`) and is handed to both web stacks as data —
+the same object to `holahost_fastapi.create_edge_app` and to `holahost_django.service_settings`.
 
 **The service's own errors:**
 
@@ -1192,8 +1212,9 @@ built wrong — publishes no error of its own: the cause is this service's, the 
 about it, and it is answered `500 InternalError` with the reason in the log. The 5xx alarm is then
 measuring what it is meant to (Metrics). Every deliberate pass-through of §8.3 — that rejection and
 the three storage failures of a budget read — is listed in the edge's `silent_500_types`, together
-with the domain's invariant violation: none is a `PlatformError`, and unlisted they would reach
-Starlette's re-raising handler and print a traceback outside the JSON log.
+with the domain's invariant violation: none is a `PlatformError`, and unlisted they would be left to
+each framework's handling of an exception nobody mapped — Starlette's re-raising handler under
+FastAPI, Django's own error log under Django — and print a traceback outside the JSON log.
 
 **Platform responses** are produced by the edge rather than by this service, and they are the same
 behind every service on the platform. They are deliberately absent from the table above: describing
@@ -1224,9 +1245,9 @@ differ.
 `401` and `403` have no body with a code. Vendor codes and provider messages are passed through in no
 case — they stay in the logs together with the number of attempts.
 
-The published schemas are assembled from `holahost_http.error_schemas` (`envelope()`, the discriminator
-on `code`, `INTERNAL_RESPONSES`, the strict `Strict` base); the service declares only the bodies of its
-own errors.
+The published schemas are assembled from `holahost_fastapi.error_schemas` (`envelope()`, the
+discriminator on `code`, `INTERNAL_RESPONSES`, the strict `Strict` base); the service declares only the
+bodies of its own errors (`interface/fastapi/error_schemas.py`).
 
 ---
 
@@ -1338,27 +1359,33 @@ the mechanism that enforces it is the implementation's choice.
 
 ### 8.1 The common outline of a request
 
-The edge is assembled by `holahost_http.create_edge_app`: the service passes in *what* runs and the
-factory decides the order (framework specification, "The order of the HTTP edge's middleware"). The
+The edge is the platform's and no framework's (`holahost_http.edge_stack`), put in front of the
+application by the serving stack's `create_edge_app`: the service passes in *what* runs and the
+builder decides the order (framework specification, "The order of the HTTP edge's middleware"). The
+outline below is the same under either web stack; where a step is a framework's, both are named. The
 resulting stack, outermost first:
 
 1. `RequestIdMiddleware` — reads `X-Request-ID`, starts the timer, echoes the header back; its
    absence → `422 MalformedRequestError`. Outermost, or a refusal at any later step would be left
    without the caller's identifier.
 2. `BodySizeLimitMiddleware` — `413 PayloadTooLargeError` by `Content-Length`, **before the body is
-   read**. Here, rather than at parse time: the framework reads the body while assembling the
-   handler's arguments, that is, before resolving its dependencies — a check expressed through
-   `Depends` accepts the whole request and only then refuses it. The transport ceiling is
+   read**. Here, rather than at parse time: either framework reads the body before the code written
+   in it gets to object — FastAPI while assembling the handler's arguments, before resolving its
+   dependencies; Django before a view runs — so a check expressed inside the framework accepts the
+   whole request and only then refuses it. The transport ceiling is
    `MAX_INPUT_BYTES` itself, over the whole body: nothing inside the body is measured in bytes again,
    so there is no inner limit to derive it from or to advertise instead.
 3. `HolahostAuthMiddleware` — `401` on failure; the only thing that puts the token into `scope`.
 4. `RateLimitMiddleware` — `429` + `Retry-After` when exceeded; keyed by the token from step 3.
-5. Routing → `interface/http/schemas.GenerateRequest`: parsing the body and the `Idempotency-Key`
-   header; a wrong type, a missing or an unknown field → `422 InvalidPayloadError`. The route attaches
-   `requested_model` to the request's completion event (`holahost_http.add_log_fields`) before the use
-   case runs, so a refusal's event names it too.
+5. Routing → the request schema — `interface/fastapi/schemas.GenerateRequest`, or the serializer of
+   the same shape in `interface/django/serializers.py`: parsing the body and the `Idempotency-Key`
+   header; a wrong type, a missing or an unknown field → `422 InvalidPayloadError`, with the same
+   `details.field` under either. What follows is written once, in `interface/http/operations.py`,
+   which both the route and the view call: it attaches `requested_model` to the request's completion
+   event (`holahost_http.add_log_fields`) before the use case runs, so a refusal's event names it too.
 6. `GenerateUseCase.execute(cmd)`.
-7. The `holahost_http` exception handlers — an application error → a status, an envelope and the
+7. The exception mapping — `holahost_http.ErrorAnswers`, asked by the serving stack's binding: an
+   application error → a status, an envelope and the
    headers it owes per the service's `ERROR_CONTRACT`; a domain exception no use case translated, and
    every deliberate pass-through of §8.3 → `500` with empty `details`, through `silent_500_types`
    (framework specification, "Brief: domain exceptions"). The event they write carries the error's
@@ -1500,6 +1527,7 @@ conventions — the defaults". Only the deviations and additions are here.
 | **Smoke after the rollout** | two steps. First the free one — the platform's `/health` loop, retried within a window. Then one generation on `fast` (the cheapest alias, kept so by the registry) with `max_tokens: 1`: the only smoke check on the platform that **costs money**, so it is sent once, with no loop and no retry — a failure fails the rollout, and re-running it is a person's decision. It needs a caller's identity: a client registered in `auth` with `llm-client` among its audiences, its credentials stored in the GitHub environment (`LLM_CLIENT_SMOKE_CLIENT_ID` / `_SECRET`); the token is the frame's S2S `client_credentials`. Until those exist the step is skipped with a notice and the rollout checks health only |
 | **CI's access to provider keys** | the CI role has none and never gets any: only the instance role reads the keys (B-2). That is why the smoke check goes through the service itself rather than straight to the vendor |
 | **The order in `deploy`** | no difference: migrations before the container comes up |
+| **Two web stacks** | the service ships both (ADR B-15), so the framework specification's tests for such a service are mandatory here: the catalogs the two migration tools build are compared; the migration step of either stack, run against a database the other built, fails and leaves its tables as they were; every end-to-end test runs against both applications, with the vendor scripted on both; a parity suite compares their answers to the same requests — the request schema above all; what one stack wrote to the usage log the other counts against the budget; and the image's command is started as a process for each. The end-to-end tests are written on the platform's framework-free client (`holahost_http.testing.AsgiClient`). `ci-image` builds an image of each stack and checks that it carries that stack and nothing of the other |
 | **Before an AWS account exists** | as for every service: `terraform validate` always runs, `terraform plan` waits for the repository variable `AWS_ACCOUNT_ID`, and the rollout pipelines carry a placeholder account until the OIDC roles exist. The first rollout is by hand (runbook, "Rolling out by hand") |
 | **`Makefile`** | `include ../../make/common.mk` plus the service's name and the image size ceiling; the targets are shared, and the one of its own is `validate-registry` |
 | **The service skeleton** | copied from `holahost/templates/service` — the clean-architecture tree, the tooling, the test skeleton and the Terraform roots are already in place |
@@ -1518,13 +1546,20 @@ them.
 - `LIB-01` `holahost-auth` — JWT validation; `AuthConfig` reads its five variables from the
   environment itself, and the service sets only `EXPECTED_AUDIENCE`
 - `LIB-02` `holahost-http` — the error envelope and `PlatformError`; the edge's middleware and their
-  assembly by `create_edge_app`; `RateLimiter` and its in-memory implementation; the exception handler
-  driven by the service's contract; the platform errors and the published schemas; `bearer_scheme`
+  order (`edge_stack`); `RateLimiter` and its in-memory implementation; the exception → answer mapping
+  driven by the service's contract (`ErrorAnswers`); the platform errors
 - `LIB-03` `holahost-observability` — the JSON logger, the field allowlist mechanism, the core
   `op_completed` fields, the free-text scrubber
-- `LIB-04` `holahost-db` — the three storage-failure types and the translation of vendor errors,
-  `UnitOfWork` and its SQLAlchemy implementation, the engine factory, the settings of the two Postgres
-  identities, role provisioning, the skeleton of `alembic/env.py`
+- `LIB-04` `holahost-db` — the three storage-failure types and the classification of driver errors,
+  the `UnitOfWork` port, the settings of the two Postgres identities, the pool and timeout limits,
+  role provisioning
+
+These four know no web framework and no ORM. Each web stack consumes them through its bindings, which
+export the same names for the same roles: `holahost-fastapi` (`create_edge_app`, the exception
+handlers, `current_token`, the published error schemas, `bearer_scheme`) and `holahost-sqlalchemy`
+(the engine, the unit of work, `translate_db_errors`, the skeleton of Alembic's `env.py`, the
+migration run) for the FastAPI stack; `holahost-django` (the same roles on Django REST Framework and
+Django ORM) for the Django stack.
 
 ### Backend — Domain
 
@@ -2004,3 +2039,39 @@ Consequences: gluing an instruction together with untrusted content by mistake b
 any provider's adapter receives the boundary explicitly. In exchange the contract diverges slightly
 from those vendor APIs where the system role sits in the common list — the adapter is obliged to
 perform the conversion.
+
+**B-15. Two web stacks behind the ports: FastAPI over SQLAlchemy, and Django REST Framework over Django ORM**
+Context: the ports isolate the use case from the framework and from the storage library, so both are
+replaceable in principle; whether they are replaceable in fact is only known once a second
+implementation exists and is held to the same contract. The platform fixes the rule for a service
+that ships both (framework specification, "Two web stacks behind one contract").
+Decision: the service is implemented on both stacks, as equals — in substance and in name. The
+domain, the use case, the configuration, the provider adapters and what the route does are written
+once (`interface/http/` for the interface's share, importing neither framework); the two storage
+adapters, the HTTP binding, the entry point and the migration exist once per stack, each named for its
+stack and with a peer of the same name on the other: `interface/fastapi` and `interface/django`,
+`db/sqlalchemy` and `db/django`, `bootstrap_fastapi` and `bootstrap_django`, the Poetry groups `fastapi`
+and `django`. `import-linter` contracts hold the shared part free of both and each stack free of the
+other. An image is built for one stack (`WEB_STACK`) and carries nothing of the other, and the stack
+an environment runs is the value of that build argument in the Dockerfile — this service's decision,
+not a default of the platform's. It is chosen once: a database is migrated by that stack's tool for
+its whole life, and moving an existing environment to the other stack is a manual procedure (the
+runbook). Django ORM is used as a row mapper and a query builder: its model is a row, the
+entity stays the domain's own — the reasoning of B-11 is unchanged. The budget stays an aggregate over
+the usage log (§6.1), computed by one statement on either stack, and the append stays idempotent on
+the record's identifier.
+Rejected: Django as a second set of adapters selected at run time by an environment variable (one
+image would carry both stacks' dependencies, and a typo in an `.env` would start the other stack
+against the same usage log); a schema of the Django stack's own (two logs are two budgets — a switch
+would reset every caller's spend); accepting the names Django's migration generator chooses (the two
+stacks would describe different catalogs, and neither could serve a database the other built); DRF's
+stock fields for the request body (they coerce — `"temperature": true` would be served as `1.0`, and a
+misspelt optional field would be ignored — where the published schema refuses both); an unattended
+switch — each migration declared as a pair and each tool reading the other's record (machinery paid
+for with every schema change, for a move that happens rarely if ever).
+Consequences: the claim that the framework and the ORM are details is tested rather than asserted — by
+the catalog comparison, the parity suite and the check that each image carries its own stack alone.
+In exchange the schema change, the route binding and each storage adapter are written twice; moving
+an existing environment to the other stack takes manual steps, its usage log and budgets intact;
+and the published schema is generated from one stack and held on the other only by tests: a
+contract change the parity suite does not exercise can diverge unnoticed.

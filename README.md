@@ -4,8 +4,12 @@ A property-management platform for short-term-rental hosts — calendar, pricing
 — built as a microservice monorepo on AWS: Docker Compose services on a shared network behind an API
 Gateway, each one an independent deploy unit.
 
-The architecture, the contract every microservice satisfies and the shared libraries are described
-in [`holahost/README.md`](holahost/README.md).
+A service is served by one of two web stacks — FastAPI over SQLAlchemy, or Django REST Framework
+over Django ORM — as equals: the platform's libraries, service template and pipelines support both
+and prefer neither, and both existing services ship both behind one contract.
+
+The architecture, the contract every microservice satisfies, the two stacks and the shared libraries
+are described in [`holahost/README.md`](holahost/README.md).
 
 ## Layout
 
@@ -16,7 +20,7 @@ holahost/
   tools/<tool>/       console and dev-only tools — not deploy units
   templates/service/  the skeleton a new service is copied from
   infra/modules/      Terraform modules the services' own roots call
-  make/common.mk      make targets every service includes
+  make/               make targets every service includes, and the per-image stack check
 .github/  .pre-commit-config.yaml  .tool-versions  CONTRIBUTING.md
 ```
 
@@ -24,11 +28,12 @@ holahost/
 
 | Component | State |
 |---|---|
-| [`holahost-observability`](holahost/libs/holahost-observability/README.md), [`holahost-http`](holahost/libs/holahost-http/README.md), [`holahost-auth`](holahost/libs/holahost-auth/README.md), [`holahost-db`](holahost/libs/holahost-db/README.md) | implemented |
-| [`rag-documents`](holahost/services/rag-documents/README.md) — document ingestion and vector search | implemented, with CI/CD and Terraform |
-| [`templates/service`](holahost/templates/service/README.md) — new-service skeleton | implemented |
+| The platform's rules, free of any web framework or ORM: [`holahost-observability`](holahost/libs/holahost-observability/README.md), [`holahost-http`](holahost/libs/holahost-http/README.md), [`holahost-auth`](holahost/libs/holahost-auth/README.md), [`holahost-db`](holahost/libs/holahost-db/README.md) | implemented |
+| Their bindings to the two web stacks: [`holahost-fastapi`](holahost/libs/holahost-fastapi/README.md) and [`holahost-sqlalchemy`](holahost/libs/holahost-sqlalchemy/README.md); [`holahost-django`](holahost/libs/holahost-django/README.md) | implemented |
+| [`rag-documents`](holahost/services/rag-documents/README.md) — document ingestion and vector search | implemented on both stacks, with CI/CD and Terraform |
+| [`templates/service`](holahost/templates/service/README.md) — new-service skeleton, both stacks wired end to end | implemented |
 | `infra/modules` — `service-ecr`, `service-observability` | implemented |
-| [`llm-client`](holahost/services/llm-client/README.md) — facade over external LLM providers | implemented, with CI/CD and Terraform |
+| [`llm-client`](holahost/services/llm-client/README.md) — facade over external LLM providers | implemented on both stacks, with CI/CD and Terraform |
 | [`guest-reply`](holahost/tools/guest-reply/README.md) — console orchestrator | implemented, with CI |
 | [`dev-minter`](holahost/tools/dev-minter/README.md) — dev-only token minter and JWKS, until `auth` exists | implemented, with CI |
 | `auth` — JWT issuer; platform Terraform root; web frontend | designed, not built |

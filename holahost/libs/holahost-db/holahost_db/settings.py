@@ -3,9 +3,9 @@
 They are separate models rather than fields on one, and the split is load-bearing in both
 directions. The serving application must never hold superuser credentials — that is what
 makes its own role's inability to bypass row-level security mean anything. And the
-deploy-time entry points (``alembic``'s ``env.py``, role provisioning) must be able to
-construct exactly the credentials they use without supplying every unrelated required field
-a service's own ``Settings`` has.
+deploy-time entry points (the migration step, role provisioning) must be able to construct
+exactly the credentials they use without supplying every unrelated required field a
+service's own ``Settings`` has.
 """
 
 from __future__ import annotations
@@ -28,15 +28,16 @@ def postgres_dsn(*, username: str, password: SecretStr, host: str, port: int, db
     ``generate-random-password`` includes ``/`` unless ``--exclude-characters`` says
     otherwise.
 
-    The scheme carries the driver dialect, ``postgresql+psycopg``: every consumer reaches
-    Postgres through SQLAlchemy, so the dialect is not a per-caller decision.
+    The scheme is plain ``postgresql``, the form Postgres itself defines and the driver
+    takes as it is. A persistence stack that needs more — SQLAlchemy names its driver in
+    the scheme — adds it in its own library, so the URL here belongs to neither.
 
     Raises:
         ValidationError: the assembled URL does not parse — in practice, a ``/`` in the
             password.
     """
     dsn = PostgresDsn.build(
-        scheme="postgresql+psycopg",
+        scheme="postgresql",
         username=username,
         password=password.get_secret_value(),
         host=host,
@@ -85,9 +86,10 @@ class AppRoleSettings(PostgresLocation):
 class SuperuserSettings(PostgresLocation):
     """The credentials the deploy-time elevated entry points authenticate with.
 
-    Read by two callers, both run once per deploy: ``alembic``'s ``env.py`` and role
-    provisioning. Neither inherits ``AppRoleSettings`` — the deploy passes the app role's
-    password only to the provisioning step.
+    Read by two callers, both run once per deploy: the migration step — Alembic's or
+    Django's, whichever the image's web stack runs — and role provisioning. Neither
+    inherits ``AppRoleSettings`` — the deploy passes the app role's password only to the
+    provisioning step.
     """
 
     # The compose ``postgres`` service reads this same variable to name the role its initdb

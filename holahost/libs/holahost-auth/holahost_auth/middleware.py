@@ -1,38 +1,48 @@
-"""Authentication as ASGI middleware — validation before routing."""
+"""Authentication as ASGI middleware — validation before routing, for either web stack."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import cast
 
-from holahost_http.errors import RejectionLogger
-from starlette.responses import JSONResponse
-from starlette.types import ASGIApp, Receive, Scope, Send
+from holahost_http import (
+    ASGIApp,
+    Receive,
+    RejectionLogger,
+    Scope,
+    Send,
+    request_header,
+    request_state,
+    send_json,
+)
 
 from holahost_auth.config import AuthConfig
+from holahost_auth.context import TokenContext
 from holahost_auth.exceptions import AuthenticationError, JwksUnavailableError
 from holahost_auth.jwks import build_jwks_client
 from holahost_auth.validator import authenticate
 
-# noqa: ruff's hardcoded-password heuristic fires on the name. This is a dict key, and an
-# exported one — `request.state.token` is what consuming routes read.
+# The suppression: ruff's hardcoded-password heuristic fires on the name. This is a dict
+# key, and an exported one — it is where a route of either web stack finds the caller.
 TOKEN_SCOPE_KEY = "token"  # noqa: S105
 
 
 class HolahostAuthMiddleware:
     """Validates the bearer token before the request reaches routing.
 
-    Ahead of routing because a framework resolves the request body while building the
-    endpoint's arguments, before its dependencies run — so authentication written as a
-    dependency lets every unauthenticated caller spend the service's bandwidth and memory
-    on a full upload before being told 401.
+    Ahead of routing because under either web stack a route is reached too late: FastAPI
+    resolves the request body while building the endpoint's arguments, before its
+    dependencies run, and Django's ASGI handler reads it before it creates the request — so
+    authentication written inside the framework lets every unauthenticated caller spend the
+    service's bandwidth and memory on a full upload before being told 401.
 
-    Stores the validated ``TokenContext`` at ``scope["state"]["token"]``, which is what
-    ``request.state.token`` reads, so handlers (see ``current_token``) and later
-    middleware such as rate limiting both see it.
+    Stores the validated ``TokenContext`` at ``scope["state"]["token"]``, where a route
+    (through its stack's ``current_token``) and later middleware such as rate limiting both
+    read it — see ``token_in_scope``.
 
     Failures are answered here, not raised: an exception from middleware flies past the
-    app's exception handlers, bound inside the stack, and becomes a 500. Neither body
-    carries a reason — the cause is logged instead.
+    framework's exception mapping, which runs inside the stack, and becomes a 500. Neither
+    body carries a reason — the cause is logged instead.
 
     Args:
         config: This service's validation configuration.
@@ -59,37 +69,58 @@ class HolahostAuthMiddleware:
             await self.app(scope, receive, send)
             return
 
-        authorization: str | None = None
-        for raw_name, raw_value in scope["headers"]:
-            if raw_name.lower() == b"authorization":
-                authorization = raw_value.decode("latin-1")
-                break
-
+        authorization = request_header(scope, "Authorization")
         try:
             token = authenticate(authorization, config=self._config, jwks_client=self._jwks_client)
         except AuthenticationError as exc:
-            await self._refuse(scope, receive, send, 401, "Unauthorized", exc.reason)
+            await self._refuse(scope, send, 401, "Unauthorized", exc.reason)
             return
         except JwksUnavailableError as exc:
             # An unreachable or malformed JWKS endpoint would reject every otherwise
             # valid token. Reporting that as 401 would dress a live incident up as a
             # wave of bad credentials.
-            await self._refuse(scope, receive, send, 503, "Service Unavailable", exc.reason)
+            await self._refuse(scope, send, 503, "Service Unavailable", exc.reason)
             return
 
-        scope.setdefault("state", {})[TOKEN_SCOPE_KEY] = token
+        request_state(scope)[TOKEN_SCOPE_KEY] = token
         await self.app(scope, receive, send)
 
     async def _refuse(
-        self,
-        scope: Scope,
-        receive: Receive,
-        send: Send,
-        status: int,
-        detail: str,
-        reason: str,
+        self, scope: Scope, send: Send, status: int, detail: str, reason: str
     ) -> None:
         if self._on_rejected is not None:
             self._on_rejected(scope, outcome=str(status), detail=reason)
-        response = JSONResponse(status_code=status, content={"detail": detail})
-        await response(scope, receive, send)
+        await send_json(send, status=status, content={"detail": detail})
+
+
+def token_in_scope(scope: Scope) -> TokenContext | None:
+    """The caller ``HolahostAuthMiddleware`` validated for this request, or ``None``.
+
+    ``None`` when the middleware did not authenticate the request: it is not in the stack,
+    or the path is one of its ``public_paths``. Never validates anything itself.
+    """
+    token = scope.get("state", {}).get(TOKEN_SCOPE_KEY)
+    # cast rather than isinstance: the middleware above is the only writer of this key,
+    # and an assert would be stripped under `-O` exactly where it was meant to hold.
+    return cast(TokenContext | None, token)
+
+
+def validated_token(scope: Scope) -> TokenContext:
+    """The caller's validated ``TokenContext`` — what a route that needs a caller asks for.
+
+    What each web stack's ``current_token`` is built on, so that the two cannot come to
+    disagree about what an unauthenticated route is.
+
+    Raises:
+        RuntimeError: the route is not covered by ``HolahostAuthMiddleware`` (or is listed
+            among its ``public_paths``). A wiring mistake, not a caller error — it must not
+            be answered with 401, which would report a service defect as bad credentials.
+    """
+    token = token_in_scope(scope)
+    if token is None:
+        raise RuntimeError(
+            f"no validated token for {scope['method']} {scope['path']} — the route reads "
+            f"the caller but HolahostAuthMiddleware did not authenticate the request "
+            f"(missing from the edge, or the path is listed in public_paths)"
+        )
+    return token

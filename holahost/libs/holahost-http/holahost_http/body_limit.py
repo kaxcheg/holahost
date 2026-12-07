@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from starlette.types import ASGIApp, Message, Receive, Scope, Send
-
+from holahost_http.asgi import ASGIApp, Message, Receive, Scope, Send
 from holahost_http.errors import (
     PayloadTooLargeError,
     RejectionLogger,
@@ -54,9 +53,10 @@ class BodySizeLimitMiddleware:
       half the cap would be a header check that any client can opt out of by not
       sending the header.
 
-    Middleware rather than a check inside the handler, because a framework resolves a
-    multipart form by reading the whole body first: ``await request.form()`` runs before
-    the endpoint's dependencies.
+    Middleware rather than a check inside the handler, because under either web stack the
+    handler is reached too late: FastAPI resolves a multipart form by reading the whole body
+    before the endpoint's dependencies run, and Django's ASGI handler reads it before it
+    creates the request at all.
 
     The cap covers the whole body, framing included (see ``body_cap_for_upload``), which
     makes it a coarse outer bound rather than a replacement for the service's own check

@@ -1,21 +1,42 @@
+"""The integration suite's shared ground: one real Postgres, migrated and provisioned by
+the deploy's own entry points, and the service's real application on each web stack.
+
+The service is served by one of two stacks — FastAPI over SQLAlchemy, Django REST Framework
+over Django ORM — and this suite holds both to the same tests, side by side on one
+database. It is built by one tool, as every database is — Alembic's here — and the Django
+stack serves from it with no migration step of its own: `test_migration_stacks.py` holds
+the two tools to the same catalog, which is what makes one tool's database as good as the
+other's.
+"""
+
 from __future__ import annotations
 
-from collections.abc import Iterator
+import datetime
+import json
+import tempfile
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
+import django.conf
+import jwt as pyjwt
 import pytest
-from alembic import command
-from alembic.config import Config
-from holahost_db import SqlAlchemyUnitOfWork
-from sqlalchemy import create_engine, text
+from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi import FastAPI
+from holahost_django import close_pool
+from holahost_http import ASGIApp
+from holahost_sqlalchemy import SqlAlchemyUnitOfWork
+from jwt.algorithms import RSAAlgorithm
+from sqlalchemy import Engine, create_engine, text
 from testcontainers.community.postgres import PostgresContainer
 from tests._support.db import build_test_uow
+from tests._support.migrate import run_migrate, superuser_env
 
 from scripts.provision_app_role import provision
-
-_BACKEND_ROOT = Path(__file__).resolve().parents[2]
-_ALEMBIC_INI = _BACKEND_ROOT / "alembic.ini"
 
 # A dedicated, unprivileged role for integration tests. testcontainers' default
 # connection is a Postgres superuser, and a superuser bypasses row-level security
@@ -27,44 +48,28 @@ _ALEMBIC_INI = _BACKEND_ROOT / "alembic.ini"
 _APP_ROLE = "rag_documents_app"
 _APP_ROLE_PASSWORD = "rag-documents-app-test-only"  # test-only, not a real secret
 
+_KID = "kid-1"
 
-def _superuser_env(mp: pytest.MonkeyPatch, dsn: str) -> None:
-    """Point the standalone entry points below at this testcontainers instance.
-
-    `POSTGRES_SUPERUSER`/`POSTGRES_SUPERUSER_PASSWORD`, not `POSTGRES_USER`/`POSTGRES_PASSWORD`:
-    both `migrations/env.py` and `scripts/provision_app_role.py` are elevated operations and read
-    the superuser pair (see their own docstrings) — the plain pair means the app's own,
-    unprivileged identity everywhere in this service, and testcontainers' default connection is
-    the superuser.
-    """
-    parts = urlsplit(dsn)
-    assert parts.username and parts.password and parts.hostname and parts.port
-    mp.setenv("POSTGRES_SUPERUSER", parts.username)
-    mp.setenv("POSTGRES_SUPERUSER_PASSWORD", parts.password)
-    mp.setenv("POSTGRES_DB", parts.path.lstrip("/"))
-    mp.setenv("POSTGRES_HOST", parts.hostname)
-    mp.setenv("POSTGRES_PORT", str(parts.port))
-
-
-def _run_migrations(dsn: str) -> None:
-    """`pytest.MonkeyPatch.context()`, not a session-scoped fixture: those undo only at the
-    end of the run, and a bare `pytest` collects `tests/integration/` before `tests/unit/`,
-    so the container's random port leaks into `tests/unit/config/test_settings.py`, which
-    asserts the fixed `postgres:5432`. These variables are needed for the single
-    `command.upgrade(...)` below and nothing after it.
-    """
-    with pytest.MonkeyPatch.context() as mp:
-        _superuser_env(mp, dsn)
-        command.upgrade(Config(str(_ALEMBIC_INI)), "head")
+# Not tempfile.TemporaryDirectory(): that auto-deletes on context exit, forcing a full
+# model re-download every run. A stable subdirectory under the real system temp dir
+# (tempfile.gettempdir(), not a literal "/tmp/..." string — S108) persists the
+# ~100+ MB model across test runs, matching FastembedEmbeddingModel's own real
+# production caching behavior — loaded once per process into a volume.
+_EMBEDDING_CACHE_DIR = str(Path(tempfile.gettempdir()) / "rag-documents-test-fastembed-cache")
 
 
 def _provision_app_role(superuser_dsn: str) -> None:
     """Create the unprivileged app role by running the deploy's own provisioning script.
 
-    Same scoping reasoning as `_run_migrations` above for the `MonkeyPatch.context()`.
+    `pytest.MonkeyPatch.context()`, not a session-scoped fixture: those undo only at the
+    end of the run, and a bare `pytest` collects `tests/integration/` before `tests/unit/`,
+    so the container's random port would leak into `tests/unit/config/test_settings.py`,
+    which asserts the fixed `postgres:5432`. These variables are needed for the single
+    `provision()` below and nothing after it.
     """
     with pytest.MonkeyPatch.context() as mp:
-        _superuser_env(mp, superuser_dsn)
+        for name, value in superuser_env(superuser_dsn).items():
+            mp.setenv(name, value)
         mp.setenv("POSTGRES_USER", _APP_ROLE)
         mp.setenv("POSTGRES_PASSWORD", _APP_ROLE_PASSWORD)
         provision()
@@ -92,7 +97,9 @@ def _dsns() -> Iterator[tuple[str, str]]:
         # driver="psycopg" so the fixture hands out the same shape `config.settings` builds —
         # 'postgresql+psycopg://...', dialect included — and nothing downstream has to rewrite it.
         superuser_dsn = pg.get_connection_url(driver="psycopg")
-        _run_migrations(superuser_dsn)
+        # The deploy's own two steps, in the deploy's order: `scripts.migrate` — here for
+        # the FastAPI stack, so Alembic builds the schema — then role provisioning.
+        run_migrate(web_stack="fastapi", superuser_dsn=superuser_dsn)
         _provision_app_role(superuser_dsn)
         yield superuser_dsn, _as_app_role(superuser_dsn)
 
@@ -104,9 +111,9 @@ def pg_dsn(_dsns: tuple[str, str]) -> str:
 
 @pytest.fixture(scope="session")
 def superuser_dsn(_dsns: tuple[str, str]) -> str:
-    """Only for the one test proving a superuser bypasses RLS unconditionally
-    (test_migration_applies.py) — every other test must use `pg_dsn`/`uow`, which
-    are the unprivileged role RLS is actually meant to restrict."""
+    """For the tests that are *about* the elevated identity — a superuser bypassing RLS
+    (test_migration_applies.py), and the migration step itself. Every other test must use
+    `pg_dsn`/`uow`, which are the unprivileged role RLS is actually meant to restrict."""
     return _dsns[0]
 
 
@@ -119,9 +126,194 @@ def uow(pg_dsn: str) -> Iterator[SqlAlchemyUnitOfWork]:
         unit.dispose()
 
 
+@pytest.fixture(scope="session")
+def _truncation_engine(pg_dsn: str) -> Iterator[Engine]:
+    engine = create_engine(pg_dsn)
+    try:
+        yield engine
+    finally:
+        engine.dispose()
+
+
 @pytest.fixture(autouse=True)
-def _truncate_after(uow: SqlAlchemyUnitOfWork) -> Iterator[None]:
+def _truncate_after(_truncation_engine: Engine) -> Iterator[None]:
+    """Empty both tables after every test, whichever stack's adapters the test used.
+
+    On a connection of its own rather than through the `uow` fixture: the modules that
+    test the Django adapters define a `uow` of their own, on Django's connection, and
+    cleanup must not depend on which one a test happened to ask for.
+    """
     yield
-    with uow:
-        assert uow.active_connection is not None
-        uow.active_connection.execute(text("TRUNCATE TABLE documents, chunks CASCADE"))
+    with _truncation_engine.begin() as connection:
+        connection.execute(text("TRUNCATE TABLE documents, chunks CASCADE"))
+
+
+# ---- A token issuer, for the real application -------------------------------------------
+#
+# Self-contained JWT/JWKS fixtures. They do not reuse holahost-auth's own conftest
+# fixtures: pytest's conftest discovery only walks ancestor directories of the test being
+# run, and that file lives in a sibling package's tree. A stdlib `http.server` in a
+# background thread needs neither a new dev dependency nor cross-package `pytest_plugins`
+# wiring, and `pyjwt`/`cryptography` are already available through holahost-auth.
+
+
+@pytest.fixture(scope="session")
+def _rsa_keypair() -> tuple[rsa.RSAPrivateKey, rsa.RSAPublicKey]:
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    return private_key, private_key.public_key()
+
+
+@pytest.fixture(scope="session")
+def jwks_url(_rsa_keypair: tuple[rsa.RSAPrivateKey, rsa.RSAPublicKey]) -> Iterator[str]:
+    """A real HTTP JWKS endpoint serving one fixed RS256 key, for the test session."""
+    _, public_key = _rsa_keypair
+    jwk: dict[str, Any] = RSAAlgorithm.to_jwk(public_key, as_dict=True)
+    jwk["kid"] = _KID
+    jwk["use"] = "sig"
+    jwk["alg"] = "RS256"
+    body = json.dumps({"keys": [jwk]}).encode()
+
+    class _JwksHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass  # silence request logging — keeps test output readable
+
+    server = HTTPServer(("127.0.0.1", 0), _JwksHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}/jwks.json"
+    finally:
+        server.shutdown()
+        thread.join()
+
+
+@pytest.fixture(scope="session")
+def make_token(
+    _rsa_keypair: tuple[rsa.RSAPrivateKey, rsa.RSAPublicKey],
+) -> Callable[..., str]:
+    private_key, _ = _rsa_keypair
+
+    def _make(*, sub: str, client_id: str) -> str:
+        now = datetime.datetime.now(tz=datetime.UTC)
+        claims = {
+            "iss": "auth",
+            "aud": "rag-documents",
+            "sub": sub,
+            "client_id": client_id,
+            "iat": int(now.timestamp()),
+            "exp": int((now + datetime.timedelta(minutes=5)).timestamp()),
+        }
+        return pyjwt.encode(claims, private_key, algorithm="RS256", headers={"kid": _KID})
+
+    return _make
+
+
+# ---- The real application, on each web stack ---------------------------------------------
+
+
+def service_env(pg_dsn: str, jwks_url: str) -> dict[str, str]:
+    """The environment a process of this service starts in — what a dev `.env` holds.
+
+    `Settings` assembles the connection itself from these parts rather than reading one
+    pre-built DATABASE_URL, so the testcontainers-assigned host and port are supplied the
+    same way.
+    """
+    dsn_parts = urlsplit(pg_dsn)
+    assert dsn_parts.username and dsn_parts.password and dsn_parts.hostname and dsn_parts.port
+    return {
+        "ENV": "dev",
+        "POSTGRES_USER": dsn_parts.username,
+        "POSTGRES_PASSWORD": dsn_parts.password,
+        "POSTGRES_DB": dsn_parts.path.lstrip("/"),
+        "POSTGRES_HOST": dsn_parts.hostname,
+        "POSTGRES_PORT": str(dsn_parts.port),
+        "EMBEDDING_MODEL": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+        "EMBEDDING_CACHE_DIR": _EMBEDDING_CACHE_DIR,
+        "CHUNK_WINDOW_TOKENS": "120",
+        "CHUNK_OVERLAP_TOKENS": "16",
+        "SEARCH_TOP_K": "5",
+        "SIMILARITY_THRESHOLD": "0.30",
+        "MAX_QUERY_LENGTH": "4000",
+        "RATE_LIMIT_USER_INGEST": "60",
+        "RATE_LIMIT_USER_READ": "600",
+        "RATE_LIMIT_SERVICE_INGEST": "60",
+        "RATE_LIMIT_SERVICE_READ": "600",
+        "JWT_CLOCK_SKEW_SECONDS": "30",
+        "JWKS_URL": jwks_url,
+        "EXPECTED_ALGORITHM": "RS256",
+        "EXPECTED_ISSUER": "auth",
+        "EXPECTED_AUDIENCE": "rag-documents",
+    }
+
+
+@contextmanager
+def _service_env(pg_dsn: str, jwks_url: str) -> Iterator[None]:
+    """`service_env`, in this process's environment, for the length of one import.
+
+    `pytest.MonkeyPatch.context()`, not a session-scoped fixture: these variables are read
+    once, while a stack's entry point is imported, and a session-scoped patch would hold
+    them until the whole run's teardown — late enough to leak this container's random port
+    into `tests/unit/config/test_settings.py`, which asserts the fixed `postgres:5432`.
+    """
+    with pytest.MonkeyPatch.context() as mp:
+        for name, value in service_env(pg_dsn, jwks_url).items():
+            mp.setenv(name, value)
+        yield
+
+
+@pytest.fixture(scope="session")
+def fastapi_app(pg_dsn: str, jwks_url: str) -> FastAPI:
+    """The FastAPI stack's application, as its entry point builds it.
+
+    Session-scoped, not per-test: the composition's `@lru_cache` singletons
+    (`get_settings`/`get_engine`/`get_embedding_model`/...) live for the whole process once
+    built — matching how `bootstrap()` is meant to run exactly once per real process. One
+    real app, one real environment, shared by every test; auth tokens are cheap to mint
+    per test instead.
+    """
+    with _service_env(pg_dsn, jwks_url):
+        # Import (not call) bootstrap — the module-level `app = bootstrap()` statement in
+        # scripts/bootstrap_fastapi.py already runs bootstrap() exactly once, on this very
+        # import, which is why env vars must still be set at this point. Calling bootstrap()
+        # again here would build a redundant second FastAPI app (the @lru_cache singletons
+        # make it cheap, but it's pointless duplication and logs a second,
+        # misleadingly-instant "startup_completed" event).
+        from scripts.bootstrap_fastapi import app as built_app
+
+    return built_app
+
+
+@pytest.fixture(scope="session")
+def django_app(pg_dsn: str, jwks_url: str) -> Iterator[ASGIApp]:
+    """The Django stack's application, as its entry point builds it — on the suite's one
+    database, under the unprivileged role.
+
+    No migration step of Django's precedes it: serving reads no migration record, and the
+    schema Alembic built is the one Django's migrations build (`test_migration_stacks.py`).
+
+    Also what sets Django up for this test process, once — its settings cannot be
+    replaced. So every test that touches the Django adapters depends on this fixture,
+    directly or through one built on it, and imports them inside the test: the ORM's models
+    cannot be imported before this has run.
+    """
+    if django.conf.settings.configured:
+        pytest.fail(
+            "Django was already configured in this process — by the unit suite's Django tests, "
+            "with a database that does not exist. Run the integration suite on its own "
+            "(`make test-int`) or first (a bare `pytest` collects it first)."
+        )
+
+    with _service_env(pg_dsn, jwks_url):
+        from scripts.bootstrap_django import app as built_app
+
+    yield built_app
+
+    # The pool outlives the requests; close it before the container goes away, or its
+    # worker threads log connection errors against a server that is no longer there.
+    close_pool()

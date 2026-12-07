@@ -21,11 +21,16 @@ jobs:
   ci:
     runs-on: ubuntu-latest
     env:
-      # Order follows the path-dependency graph, which runs one way only:
-      # observability (no platform deps) <- http <- auth; db depends on neither.
+      # Order follows the path-dependency graph, which runs one way only. First the four
+      # libraries that know no web framework and no ORM: observability (no platform deps)
+      # <- http <- auth, and db, which depends on neither. Then the bindings of those rules to
+      # the two web stacks, as equals: sqlalchemy (on db) and fastapi (on http and auth) for
+      # the one, django (on db, http and auth — Django is both halves) for the other.
       # Installing a package into a tree where the one it path-depends on is absent
       # resolves nothing.
-      LIBS: holahost-observability holahost-db holahost-http holahost-auth
+      LIBS: >-
+        holahost-observability holahost-db holahost-http holahost-auth
+        holahost-sqlalchemy holahost-fastapi holahost-django
     steps:
       - uses: actions/checkout@v5
         with:

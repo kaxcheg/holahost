@@ -1,9 +1,17 @@
 name: SSM migrate and deploy
 description: >
   Syncs docker-compose.yml and the environment's .env file to the target instance, then runs
-  `python -m alembic upgrade head` followed by `docker compose up -d`, using the given image.
+  `python -m scripts.migrate` followed by `docker compose up -d`, using the given image.
   Migrations always run before the container swap (recreate strategy). AWS credentials must
   already be configured.
+
+  The migration step names no tool. A service may ship two web stacks, each with its own
+  migration tool — Alembic for FastAPI, Django's migrations for Django — and the image knows
+  which it was built for (`WEB_STACK`, baked in by its Dockerfile): `scripts.migrate` runs that
+  one. A database is migrated by one tool for its whole life: an image built for the other
+  stack fails this step on the tables that are already there, and the deploy stops before the
+  container swap. Moving an environment to the other stack is a manual procedure in the
+  service's runbook, not a run of this action.
 
   The SSM command is sent, then polled to completion (`aws ssm wait command-executed`) — this
   step's own exit code reflects whether the remote script actually succeeded, not just whether
@@ -19,12 +27,12 @@ description: >
   No password goes in either embedded file (neither is allowed to carry secrets — see
   `infra/envs/<env>/main.tf`'s value-less secrets). The remote script fetches both itself, on the
   instance, via its own instance role — the same permission the `api` container already needs for
-  its own independent fetch (`scripts/bootstrap.py`):
+  its own independent fetch at startup (`scripts/startup.py`):
 
     - `db-superuser-password` — the `postgres` container's bootstrap superuser. Feeds
       `postgres`'s own initdb via Compose's `${POSTGRES_SUPERUSER_PASSWORD}` interpolation, and
       the two one-off `api` containers below, both of which are elevated operations that bypass
-      `scripts.bootstrap` and read that pair directly (`migrations/env.py`,
+      the service's entry point and read that pair directly (`scripts/migrate.py`,
       `scripts/provision_app_role.py`).
     - `db-password` — the app role's own password. Needed only by the provisioning step, which is
       what actually sets it on the role.
@@ -34,8 +42,8 @@ description: >
   anything holding the app's credentials. See docker-compose.yml's `postgres` service.
 
   USER/DB come straight from the synced `.env`, via `docker-compose.yml`'s own `env_file:` key on
-  the `postgres`/`api` services — not threaded through this script (same file
-  `scripts/bootstrap.py` itself reads from for the `api` container's own `Settings`).
+  the `postgres`/`api` services — not threaded through this script (same file the service's
+  entry point itself reads from for the `api` container's own `Settings`).
 
   Three remote steps, in order: migrate as the superuser, provision the app role, then swap the
   containers. The middle step is not optional bookkeeping — it is what applies a rotated
@@ -117,7 +125,7 @@ runs:
         SUPERPW=\$(aws secretsmanager get-secret-value --secret-id $SUPERUSER_SECRET_ID --query SecretString --output text)
         export IMAGE=${{ inputs.image }}
         export POSTGRES_SUPERUSER_PASSWORD=\$SUPERPW
-        docker compose --env-file $ENV_SUBDIR/.env run --rm -e "POSTGRES_SUPERUSER_PASSWORD=\$SUPERPW" api python -m alembic upgrade head
+        docker compose --env-file $ENV_SUBDIR/.env run --rm -e "POSTGRES_SUPERUSER_PASSWORD=\$SUPERPW" api python -m scripts.migrate
         docker compose --env-file $ENV_SUBDIR/.env run --rm -e "POSTGRES_SUPERUSER_PASSWORD=\$SUPERPW" -e "POSTGRES_PASSWORD=\$PGPW" api python -m scripts.provision_app_role
         docker compose --env-file $ENV_SUBDIR/.env up -d
         EOF

@@ -2,7 +2,8 @@
 
 One class with an `env` discriminator rather than per-env subclasses: there is a single
 config source (`os.environ`), and staging/prod populate the secret-backed variables before
-this class is constructed (see `scripts/bootstrap.py`).
+this class is constructed (see `scripts/startup.py`). Both web stacks read this one object:
+the Django stack's own settings are projected from it, never read from the environment.
 
 Inherits the application's Postgres identity from `holahost_db.AppRoleSettings`, so those
 credentials have one declaration shared with `scripts/provision_app_role.py`. The superuser

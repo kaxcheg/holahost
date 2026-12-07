@@ -31,6 +31,67 @@ EC2 instance, security group, API Gateway, CloudFront — already exists. That l
 this repository; this service's roots call the shared modules in `holahost/infra/modules/` but
 create no compute and no IAM roles of their own.
 
+## Web stack
+
+The service ships two equal, interchangeable web stacks behind one contract — `fastapi` (FastAPI
+over SQLAlchemy and Alembic) and `django` (Django REST Framework over Django ORM and Django's
+migrations) — and an image is built for one of them, carrying nothing of the other. The rule is the
+platform's (the frame specification, "Two web stacks behind one contract"); what an operator needs
+is here.
+
+| Question | Answer |
+|---|---|
+| Which stack does an environment run? | the value of `ARG WEB_STACK` in `Dockerfile` — that is what the pipeline builds |
+| Which stack does this image serve? | `docker run --rm <image> printenv WEB_STACK` |
+| How do I run a particular one locally? | `make dev-up WEB_STACK=<stack>` — `fastapi` or `django` — on a volume of its own: `make dev-down-v` first if the other stack migrated the one that is there |
+| How do I run an entry point outside an image? | name the stack: `WEB_STACK=<stack> python -m scripts.migrate`, `WEB_STACK=<stack> uvicorn scripts.asgi:app`. Nothing assumes one — an unset `WEB_STACK` is refused |
+
+**The stack is chosen once.** A database is migrated by one stack's tool for its whole life, and
+neither tool reads the other's record. An image of the other stack, deployed to an environment that
+already has a database, fails its migration step on the first table (`relation … already exists`)
+and leaves the tables as they were — a failed Django step leaves behind only its own, empty
+`django_migrations`. Migrations run before the container swap, so the old container goes on
+serving.
+
+**Moving an environment to the other stack** is therefore a manual procedure, once per
+environment:
+
+1. Bring the environment to the newest schema on the stack it runs now. The commit that changes
+   `ARG WEB_STACK` in `Dockerfile` changes nothing in the schema.
+2. Merge that one-line change. The pipeline builds and pushes the new image, and its deploy stops
+   at the migration step, as above.
+3. On the instance, write the new tool's record without running a migration — the tables are
+   already what its migrations build. The command has the shape of `migrate-<env>`
+   (`holahost/make/common.mk`) with `IMAGE` set to the new image, and runs, in place of
+   `scripts.migrate`:
+   - to `django` — `python -m scripts.django_manage migrate --fake`;
+   - to `fastapi` — `python -m scripts.alembic_manage stamp head`.
+4. Drop the old tool's record, stale from here on: `DROP TABLE alembic_version` after a move to
+   `django`, `DROP TABLE django_migrations` after a move to `fastapi`.
+5. Re-run the deploy: the migration step finds nothing to apply, and the container is swapped.
+
+Moving back, or rolling back to a digest of the other stack, is the same procedure in the other
+direction. Step 3 is sound because the two tools build identical schemas, which the test suite
+checks on every change.
+
+The usage log, and so every budget, is the environment's and not a stack's: what one stack charged
+the other goes on counting. The idempotency keys and the rate-limit counters are in the process's
+memory, as before, and are lost on a move exactly as they are on any deploy.
+
+A schema change is written for both tools — one file in each stack's folder of
+`backend/app/infrastructure/db/`: `sqlalchemy/migrations/versions/` and `django/migrations/`. Each tool's own
+commands run through a script that sets the tool up for this service, from `backend/`, with the
+superuser's variables set:
+
+| | `fastapi` | `django` |
+|---|---|---|
+| Write the migration for a changed schema | `python -m scripts.alembic_manage revision --autogenerate -m "<what changed>"` | `python -m scripts.django_manage makemigrations` |
+| Read what it will run | `python -m scripts.alembic_manage upgrade head --sql` | `python -m scripts.django_manage sqlmigrate <label> <migration>` |
+| See where a database stands | `python -m scripts.alembic_manage current` | `python -m scripts.django_manage showmigrations` |
+
+The test suite refuses a schema description its own tool's migrations do not build, and two tools
+that build different schemas — which is what catches a change written for one tool only.
+
 ## Environment config files
 
 | File | Holds | Committed |
@@ -40,7 +101,7 @@ create no compute and no IAM roles of their own.
 | Secrets Manager | both DB passwords and every provider key | — |
 
 Neither a password nor a provider key appears in a staging or prod `.env`. At container startup
-`app/scripts/bootstrap.py` fetches the DB password and the key of every enabled provider from
+`app/scripts/startup.py` fetches the DB password and the key of every enabled provider from
 Secrets Manager (`holahost/<env>/llm-client/<name>`), and hands each key on through the variable
 named after its reference (`anthropic-api-key` → `ANTHROPIC_API_KEY`); a missing one stops the
 startup. `Settings` assembles `database_url` from the password plus `postgres_user`/`postgres_db`.
@@ -181,7 +242,7 @@ export POSTGRES_SUPERUSER_PASSWORD=$(aws secretsmanager get-secret-value \
 PGPW=$(aws secretsmanager get-secret-value \
   --secret-id holahost/staging/llm-client/db-password --query SecretString --output text)
 docker compose --env-file infra/envs/staging/.env run --rm \
-  -e "POSTGRES_SUPERUSER_PASSWORD=$POSTGRES_SUPERUSER_PASSWORD" api python -m alembic upgrade head
+  -e "POSTGRES_SUPERUSER_PASSWORD=$POSTGRES_SUPERUSER_PASSWORD" api python -m scripts.migrate
 docker compose --env-file infra/envs/staging/.env run --rm \
   -e "POSTGRES_SUPERUSER_PASSWORD=$POSTGRES_SUPERUSER_PASSWORD" -e "POSTGRES_PASSWORD=$PGPW" \
   api python -m scripts.provision_app_role
@@ -226,7 +287,7 @@ the same run that starts the container, which would then fail its startup. So, b
 
 Redeploy the previous image digest via SSM Run Command: the exports and the last command of "Rolling
 out by hand" with `IMAGE=<previous digest>`. If the last migration is irreversible, restore the
-database from a snapshot rather than running `alembic downgrade`. A rollback also rolls back the
+database from a snapshot rather than running the migration tool's downgrade. A rollback also rolls back the
 registry baked into the image.
 
 **5. Rotate a DB password**

@@ -2,7 +2,7 @@
 
 Read once, at startup, and never through `Settings`: a key is a credential only the generation
 adapter needs, and every other holder of `Settings` would see it too. On staging and prod the
-variables are filled from Secrets Manager by `scripts/bootstrap.py` before anything reads them; on
+variables are filled from Secrets Manager by `scripts/startup.py` before anything reads them; on
 dev `infra/envs/dev/.env` sets them.
 """
 

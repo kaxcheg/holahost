@@ -15,8 +15,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Protocol
 
-from starlette.responses import JSONResponse
-from starlette.types import Receive, Scope, Send
+from holahost_http.asgi import Receive, Scope, Send, send_json
 
 
 class PlatformError(Exception):
@@ -119,7 +118,7 @@ class InvalidPayloadError(PlatformError):
 
     Platform-owned because every service answers it and every service's error handler
     needs a class to build when the framework's own validation rejects a request before
-    any route runs — see ``register_error_handlers``.
+    any route runs — see ``ErrorAnswers.invalid_payload``.
     """
 
     def __init__(self, field: str, limit: int | None = None) -> None:
@@ -194,17 +193,19 @@ async def send_platform_error(
 ) -> None:
     """Write ``error`` as an envelope response directly onto the ASGI channel.
 
-    Middleware cannot raise its way to a service's ``@app.exception_handler``: those are
-    bound to Starlette's ``ExceptionMiddleware``, which sits *inside* the user-middleware
-    stack, so an exception raised in middleware becomes a 500. Middleware that wants a
-    specific status has to produce the response itself.
+    Middleware cannot raise its way to a service's exception mapping: under either web
+    stack that mapping belongs to the framework, which runs *inside* the middleware stack,
+    so an exception raised in middleware becomes a 500. Middleware that wants a specific
+    status has to produce the response itself.
 
     The headers the error owes are written first; ``headers`` adds to them and wins on a clash.
+    ``scope`` and ``receive`` are taken, though the answer needs neither, so that a call reads
+    as what it is — the request ending here instead of being passed on.
     """
-    merged = {**error.headers(), **(headers or {})}
-    response = JSONResponse(
-        status_code=status,
+    del scope, receive
+    await send_json(
+        send,
+        status=status,
         content=error_envelope(error.code, str(error), error.details_dict()),
-        headers=merged or None,
+        headers={**error.headers(), **(headers or {})},
     )
-    await response(scope, receive, send)
