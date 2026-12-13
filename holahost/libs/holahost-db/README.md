@@ -57,8 +57,9 @@ What needs an ORM's objects is in the bindings, under one name in both: the pool
 
 ## What it does not provide
 
-**Repositories, schema, or a base class for either.** An owner-bound adapter is three lines
-of `bind_rls_owner` and a connection accessor; a base class over it would have to fix the
+**Repositories, schema, or a base class for either.** Scoping a transaction to its owner is
+one `bind_rls_owner` call on the unit of work's connection, once per transaction, and
+nothing a repository then repeats; a base class over repositories would have to fix the
 *set of methods* a repository has, which is the one thing that is genuinely per-service.
 
 **The row-level-security policy.** A migration's SQL is history — it records what was

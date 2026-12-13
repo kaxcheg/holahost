@@ -76,7 +76,11 @@ def test_missing_token_returns_401_without_reason_in_body(config: AuthConfig) ->
     client = AsgiClient(build_app(config))
     response = client.get("/protected")
     assert response.status_code == 401
-    assert response.json() == {"detail": "Unauthorized"}
+    # The platform's envelope, like every other refusal of the edge — and nothing in it
+    # that tells one failed validation from another.
+    assert response.json() == {
+        "error": {"code": "UnauthorizedError", "message": "unauthorized", "details": {}}
+    }
     assert "reason" not in response.text and "missing" not in response.text.lower()
 
 
@@ -94,6 +98,13 @@ def test_jwks_unavailable_returns_503_not_401(
     token = make_token(kid="kid-1", claims={**base_claims, "sub": "u", "client_id": "c"})
     response = client.get("/protected", headers={"Authorization": f"Bearer {token}"})
     assert response.status_code == 503
+    assert response.json() == {
+        "error": {
+            "code": "AuthenticationUnavailableError",
+            "message": "authentication unavailable",
+            "details": {},
+        }
+    }
 
 
 def test_rejection_is_reported_to_the_logger(config: AuthConfig) -> None:
@@ -109,7 +120,8 @@ def test_rejection_is_reported_to_the_logger(config: AuthConfig) -> None:
 
     assert len(recorded) == 1
     outcome, detail = recorded[0]
-    assert outcome == "401"
+    # The refusal's identity on the wire, as for every other error the edge answers.
+    assert outcome == "UnauthorizedError"
     assert detail  # the cause is reported to the service, never to the caller
     assert detail not in client.get("/protected").text
 

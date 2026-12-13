@@ -9,8 +9,8 @@ getters built on it.
 
 Plain getters are deliberately NOT cached — FastAPI's own per-request dependency cache
 already guarantees a single shared instance *within* one request's resolution graph, which
-is what lets a route's `uow` field and its `documents_repo_factory`'s closed-over `uow` be
-the same object.
+is what makes a route's `uow` and the one its owner scope, its repository and its vector
+search were each built on the same object — one transaction for all of them.
 """
 
 from __future__ import annotations
@@ -22,11 +22,12 @@ from fastapi import Depends
 from holahost_sqlalchemy import SqlAlchemyUnitOfWork
 from sqlalchemy import Engine
 
-from application.ports.repos import DocumentsRepoFactory
-from application.ports.uow import UnitOfWork
-from application.ports.vector import VectorSearchFactory
+from application.ports.owner_scope import OwnerScope
+from application.ports.repos import DocumentsRepo
+from application.ports.vector import VectorSearch
 from infrastructure.db.sqlalchemy.documents_repo import SqlAlchemyDocumentsRepo
 from infrastructure.db.sqlalchemy.engine import build_engine
+from infrastructure.db.sqlalchemy.owner_scope import SqlAlchemyOwnerScope
 from infrastructure.vector.sqlalchemy_vector_search import SqlAlchemyVectorSearch
 from interface.http.singletons import (
     get_auth_config,
@@ -40,14 +41,15 @@ from interface.http.singletons import (
 __all__ = [
     "get_auth_config",
     "get_chunker",
-    "get_documents_repo_factory",
+    "get_documents_repo",
     "get_embedding_model",
     "get_engine",
+    "get_owner_scope",
     "get_parser",
     "get_rate_limiter",
     "get_settings",
     "get_uow",
-    "get_vector_search_factory",
+    "get_vector_search",
 ]
 
 
@@ -56,17 +58,21 @@ def get_engine() -> Engine:
     return build_engine(get_settings().database_url.get_secret_value())
 
 
-def get_uow(engine: Annotated[Engine, Depends(get_engine)]) -> UnitOfWork:
+def get_uow(engine: Annotated[Engine, Depends(get_engine)]) -> SqlAlchemyUnitOfWork:
     return SqlAlchemyUnitOfWork(engine)
 
 
-def get_documents_repo_factory(
-    uow: Annotated[UnitOfWork, Depends(get_uow)],
-) -> DocumentsRepoFactory:
-    return lambda owner: SqlAlchemyDocumentsRepo(uow, owner)
+# The three below are annotated with the port each returns, not the adapter: that is where
+# mypy checks the adapter against its protocol.
 
 
-def get_vector_search_factory(
-    uow: Annotated[UnitOfWork, Depends(get_uow)],
-) -> VectorSearchFactory:
-    return lambda owner: SqlAlchemyVectorSearch(uow, owner)
+def get_owner_scope(uow: Annotated[SqlAlchemyUnitOfWork, Depends(get_uow)]) -> OwnerScope:
+    return SqlAlchemyOwnerScope(uow)
+
+
+def get_documents_repo(uow: Annotated[SqlAlchemyUnitOfWork, Depends(get_uow)]) -> DocumentsRepo:
+    return SqlAlchemyDocumentsRepo(uow)
+
+
+def get_vector_search(uow: Annotated[SqlAlchemyUnitOfWork, Depends(get_uow)]) -> VectorSearch:
+    return SqlAlchemyVectorSearch(uow)

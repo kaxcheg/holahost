@@ -22,9 +22,9 @@ class DjangoUnitOfWork:
 
     Where it differs is underneath. Django's connection is the calling thread's, reached
     through ``connections`` rather than held by this object, and the ORM runs every query
-    on it implicitly. So nothing here hands a connection to an adapter; what an adapter
-    gets from ``connection()`` is the assurance that a transaction is open, and the handle
-    for the few statements the ORM has no word for (``set_config`` for row-level security).
+    on it implicitly. So nothing here hands a connection to an adapter, and an ORM adapter
+    needs nothing from this object at all; ``connection()`` is the handle for the few
+    statements the ORM has no word for (``set_config`` for row-level security).
 
     Autocommit is switched off for the block rather than the block wrapped in
     ``transaction.atomic()``: the port has ``commit()`` and ``rollback()`` a use case may
@@ -95,11 +95,12 @@ class DjangoUnitOfWork:
             self.connection().rollback()
 
     def connection(self) -> BaseDatabaseWrapper:
-        """The thread's connection, for an adapter running inside ``with uow:``.
+        """The thread's connection, for a statement the ORM has no word for.
 
-        Every adapter method calls this before it touches the ORM, even one with no raw
-        statement to run: outside a ``with uow:`` the ORM would not fail but quietly run
-        each query in a transaction of its own, on a connection nobody returns to the pool.
+        An ORM adapter does not need it: its queries run on this connection by themselves,
+        in whatever transaction is open on the thread. That one is open is the use case's
+        to ensure — the block is where its atomicity and its row locks live — and no
+        adapter calls this in order to check.
 
         Raises:
             RuntimeError: called outside a transaction — a wiring defect, since every port

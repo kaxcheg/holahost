@@ -2,11 +2,13 @@ from __future__ import annotations
 
 from typing import Any
 
-from holahost_sqlalchemy import SqlAlchemyUnitOfWork, bind_rls_owner, translate_db_errors
-from sqlalchemy import Connection, RowMapping, delete, insert, select, update
+# The statement constructors go by `sa.`: imported by name, `update` and `delete` would read
+# as this adapter's own methods of the same names.
+import sqlalchemy as sa
+from holahost_sqlalchemy import SqlAlchemyUnitOfWork, translate_db_errors
+from sqlalchemy import Connection, RowMapping
 
 from application.exceptions import NotFoundError
-from application.ports.repos import DocumentsRepo
 from domain.entities.chunk import Chunk
 from domain.entities.document import Document
 from domain.value_objects.document_id import DocumentId
@@ -51,65 +53,63 @@ def _chunk_values(chunk: Chunk) -> dict[str, Any]:
     }
 
 
-class SqlAlchemyDocumentsRepo(DocumentsRepo):
+class SqlAlchemyDocumentsRepo:
     """Adapter for the `DocumentsRepo` port (application/ports/repos.py) — persists
     `Document` rows together with the `Chunk` rows they own — one repo for the aggregate,
     chunks are never written independently. Runs on `uow.active_connection`: every call
     happens inside an active transaction, so there is no standalone-connection branch
     here.
 
-    Owner isolation is enforced by Postgres RLS, bound per call via
-    `_bind_owner()` — no method here filters by owner in its own SQL.
+    Knows no owner and filters by none in its own SQL: isolation is Postgres RLS, on the
+    transaction the use case scoped through `SqlAlchemyOwnerScope`. A document that is not
+    the transaction's owner's is invisible to `get`, `update` and `delete`, and refused on
+    `add` by the policy's `WITH CHECK` — an `IntegrityError`.
     """
 
-    _uow: SqlAlchemyUnitOfWork  # narrows the inherited attribute for this adapter
+    def __init__(self, uow: SqlAlchemyUnitOfWork) -> None:
+        self._uow = uow
 
     def _connection(self) -> Connection:
         return self._uow.connection()
 
-    def _bind_owner(self) -> None:
-        bind_rls_owner(self._connection(), self._owner.value)
-
-    def _add_impl(self, document: Document) -> None:
-        if document.owner != self._owner:
-            raise RuntimeError("add() called with mismatched owner")
+    def add(self, document: Document) -> None:
         if document.chunks is None:
             raise RuntimeError("add() called with unset chunks")
         with translate_db_errors():
             conn = self._connection()
-            conn.execute(insert(schema.documents).values(_document_values(document)))
-            conn.execute(insert(schema.chunks), [_chunk_values(c) for c in document.chunks])
+            conn.execute(sa.insert(schema.documents).values(_document_values(document)))
+            conn.execute(sa.insert(schema.chunks), [_chunk_values(c) for c in document.chunks])
 
-    def _get_impl(self, document_id: DocumentId, *, lock: bool) -> Document | None:
-        stmt = select(schema.documents).where(schema.documents.c.id == document_id)
+    def get(self, document_id: DocumentId, *, lock: bool = False) -> Document | None:
+        stmt = sa.select(schema.documents).where(schema.documents.c.id == document_id)
         if lock:
             stmt = stmt.with_for_update()
         with translate_db_errors():
             row = self._connection().execute(stmt).mappings().one_or_none()
         return _document_from_row(row) if row is not None else None
 
-    def _update_impl(self, document: Document) -> None:
-        if document.owner != self._owner:
-            raise RuntimeError("update() called with mismatched owner")
+    def update(self, document: Document) -> None:
         values = _document_values(document)
         del values["id"]
         with translate_db_errors():
             conn = self._connection()
             result = conn.execute(
-                update(schema.documents).where(schema.documents.c.id == document.id).values(values)
+                sa.update(schema.documents)
+                .where(schema.documents.c.id == document.id)
+                .values(values)
             )
             if result.rowcount == 0:
                 raise NotFoundError
             if document.chunks is not None:
                 conn.execute(
-                    delete(schema.chunks).where(schema.chunks.c.document_id == document.id)
+                    sa.delete(schema.chunks).where(schema.chunks.c.document_id == document.id)
                 )
-                conn.execute(insert(schema.chunks), [_chunk_values(c) for c in document.chunks])
+                conn.execute(sa.insert(schema.chunks), [_chunk_values(c) for c in document.chunks])
 
-    def _delete_impl(self, document_id: DocumentId) -> None:
+    def delete(self, document_id: DocumentId) -> None:
         with translate_db_errors():
             result = self._connection().execute(
-                delete(schema.documents).where(schema.documents.c.id == document_id)
+                sa.delete(schema.documents).where(schema.documents.c.id == document_id)
             )
             if result.rowcount == 0:
                 raise NotFoundError

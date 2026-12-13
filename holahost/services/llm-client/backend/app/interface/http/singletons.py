@@ -6,7 +6,7 @@ the rate limiter's counters, the validated settings. None of them knows which st
 the request — nothing here imports FastAPI, Django or a database driver — so each stack's
 own composition (`interface/fastapi/dependencies.py` over SQLAlchemy,
 `interface/django/dependencies.py` over Django ORM) adds only what is its own: the unit of
-work, the two repositories reading through it, and the use case built over them.
+work, the two repositories, and the use case built over them.
 
 One set of getters rather than one per stack, so that "the idempotency store" is the same
 object whichever stack asks, and a startup check made through one of these has checked

@@ -96,7 +96,9 @@ def test_missing_token_returns_401_against_the_real_app(client: AsgiClient) -> N
     )
 
     assert response.status_code == 401
-    assert response.json() == {"detail": "Unauthorized"}
+    assert response.json() == {
+        "error": {"code": "UnauthorizedError", "message": "unauthorized", "details": {}}
+    }
 
 
 @contextmanager

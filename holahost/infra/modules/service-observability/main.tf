@@ -38,13 +38,15 @@ resource "aws_sns_topic_subscription" "alerts_email" {
 }
 
 # ---- The service failed ---------------------------------------------------------------
-# `InternalError` is the platform's out-of-contract identity; `5*` catches a bare numeric
-# status logged by the handler that answers a framework-level failure.
+# `InternalError` is the platform's out-of-contract identity; `AuthenticationUnavailableError`
+# is what `holahost-auth` answers `503` with when it cannot fetch the keys, a failure of every
+# request at once; `5*` catches a bare numeric status logged by the handler that answers a
+# framework-level failure.
 
 resource "aws_cloudwatch_log_metric_filter" "http_5xx" {
   name           = "${local.prefix}-5xx"
   log_group_name = aws_cloudwatch_log_group.app.name
-  pattern        = "{ $.event = \"op_completed\" && ($.outcome = \"InternalError\" || $.outcome = \"5*\") }"
+  pattern        = "{ $.event = \"op_completed\" && ($.outcome = \"InternalError\" || $.outcome = \"AuthenticationUnavailableError\" || $.outcome = \"5*\") }"
 
   metric_transformation {
     name      = "Http5xxCount"
@@ -74,9 +76,10 @@ resource "aws_cloudwatch_metric_alarm" "http_5xx" {
 resource "aws_cloudwatch_log_metric_filter" "auth_failures" {
   name           = "${local.prefix}-auth-failures"
   log_group_name = aws_cloudwatch_log_group.app.name
-  # `403` never fires in a service whose foreign resources answer 404, but matching it
-  # anyway keeps this the same filter behind every service.
-  pattern = "{ $.event = \"op_completed\" && ($.outcome = \"401\" || $.outcome = \"403\") }"
+  # `UnauthorizedError` is what `holahost-auth` answers `401` with. `403` never fires in a
+  # service whose foreign resources answer 404, but matching it anyway keeps this the same
+  # filter behind every service.
+  pattern = "{ $.event = \"op_completed\" && ($.outcome = \"UnauthorizedError\" || $.outcome = \"403\") }"
 
   metric_transformation {
     name      = "AuthFailureCount"

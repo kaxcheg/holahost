@@ -7,18 +7,24 @@ from typing import cast
 
 from holahost_http import (
     ASGIApp,
+    PlatformError,
     Receive,
     RejectionLogger,
     Scope,
     Send,
     request_header,
     request_state,
-    send_json,
+    send_platform_error,
 )
 
 from holahost_auth.config import AuthConfig
 from holahost_auth.context import TokenContext
-from holahost_auth.exceptions import AuthenticationError, JwksUnavailableError
+from holahost_auth.exceptions import (
+    AuthenticationError,
+    AuthenticationUnavailableError,
+    JwksUnavailableError,
+    UnauthorizedError,
+)
 from holahost_auth.jwks import build_jwks_client
 from holahost_auth.validator import authenticate
 
@@ -41,8 +47,10 @@ class HolahostAuthMiddleware:
     read it — see ``token_in_scope``.
 
     Failures are answered here, not raised: an exception from middleware flies past the
-    framework's exception mapping, which runs inside the stack, and becomes a 500. Neither
-    body carries a reason — the cause is logged instead.
+    framework's exception mapping, which runs inside the stack, and becomes a 500. Both are
+    answered in the platform's error envelope — ``401 UnauthorizedError`` and
+    ``503 AuthenticationUnavailableError`` — and neither body carries a reason: the cause is
+    logged instead.
 
     Args:
         config: This service's validation configuration.
@@ -73,24 +81,33 @@ class HolahostAuthMiddleware:
         try:
             token = authenticate(authorization, config=self._config, jwks_client=self._jwks_client)
         except AuthenticationError as exc:
-            await self._refuse(scope, send, 401, "Unauthorized", exc.reason)
+            await self._refuse(scope, receive, send, 401, UnauthorizedError(), exc.reason)
             return
         except JwksUnavailableError as exc:
             # An unreachable or malformed JWKS endpoint would reject every otherwise
             # valid token. Reporting that as 401 would dress a live incident up as a
             # wave of bad credentials.
-            await self._refuse(scope, send, 503, "Service Unavailable", exc.reason)
+            await self._refuse(
+                scope, receive, send, 503, AuthenticationUnavailableError(), exc.reason
+            )
             return
 
         request_state(scope)[TOKEN_SCOPE_KEY] = token
         await self.app(scope, receive, send)
 
     async def _refuse(
-        self, scope: Scope, send: Send, status: int, detail: str, reason: str
+        self,
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+        status: int,
+        error: PlatformError,
+        reason: str,
     ) -> None:
+        """Answer with ``error`` in the platform's envelope; ``reason`` goes to the log only."""
         if self._on_rejected is not None:
-            self._on_rejected(scope, outcome=str(status), detail=reason)
-        await send_json(send, status=status, content={"detail": detail})
+            self._on_rejected(scope, outcome=error.code, detail=reason)
+        await send_platform_error(scope, receive, send, status=status, error=error)
 
 
 def token_in_scope(scope: Scope) -> TokenContext | None:

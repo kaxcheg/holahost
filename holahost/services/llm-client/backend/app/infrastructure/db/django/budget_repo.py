@@ -8,7 +8,7 @@ from typing import Literal
 
 from django.db.models import Q, Sum
 from django.db.models.functions import Coalesce
-from holahost_django import DjangoUnitOfWork, translate_db_errors
+from holahost_django import translate_db_errors
 
 from domain.entities.budget import Budget
 from domain.value_objects.budget_scope import BudgetScope
@@ -26,10 +26,12 @@ class DjangoBudgetRepo:
 
     No lock, by the port's contract: one aggregate is one statement, and overspend within a single
     call is accepted.
+
+    Holds no unit of work: the ORM runs on the calling thread's connection, in the transaction
+    the use case has open on it.
     """
 
-    def __init__(self, uow: DjangoUnitOfWork, caps: Mapping[BudgetScope, Usage]) -> None:
-        self._uow = uow
+    def __init__(self, caps: Mapping[BudgetScope, Usage]) -> None:
         self._caps = caps
 
     def client_state(
@@ -44,9 +46,6 @@ class DjangoBudgetRepo:
         return self._budget(BudgetScope.PROVIDER, provider, Q(provider=provider.value))
 
     def _budget(self, scope: BudgetScope, key: ClientId | ProviderName, subject: Q) -> Budget:
-        # Asked for before the ORM is touched: outside `with uow:` the query would not fail
-        # but run on a connection nobody returns to the pool.
-        self._uow.connection()
         window_start = current_window_start()
         with translate_db_errors():
             spent = UsageRecordRow.objects.filter(subject, created_at__gte=window_start).aggregate(

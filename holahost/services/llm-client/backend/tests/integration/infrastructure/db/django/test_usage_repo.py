@@ -5,7 +5,7 @@ Run on the database the FastAPI stack's migrations built and the Django stack to
 (`django_app`), under the unprivileged role.
 
 The adapter is imported inside the fixture rather than at the top: it imports the ORM's
-model, which exists only once Django is set up — and `django_uow` depends on what sets it up.
+model, which exists only once Django is set up — and `django_app` is what sets it up.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from holahost_django import DjangoUnitOfWork
+from holahost_http import ASGIApp
 from holahost_sqlalchemy import SqlAlchemyUnitOfWork
 from sqlalchemy import RowMapping, select
 from tests._support.builders import make_record, make_usage
@@ -27,10 +28,13 @@ pytestmark = pytest.mark.integration
 
 
 @pytest.fixture
-def repo(django_uow: DjangoUnitOfWork) -> DjangoUsageRepo:
+def repo(django_app: ASGIApp) -> DjangoUsageRepo:
+    """Takes no unit of work: the ORM runs on the thread's connection, in the transaction
+    a test opens with `django_uow` around each call."""
+    del django_app  # depended on for what it sets up, not for the application
     from infrastructure.db.django.usage_repo import DjangoUsageRepo
 
-    return DjangoUsageRepo(django_uow)
+    return DjangoUsageRepo()
 
 
 def _rows(uow: SqlAlchemyUnitOfWork) -> list[RowMapping]:
@@ -70,9 +74,3 @@ class TestAdd:
             repo.add(record)
 
         assert len(_rows(uow)) == 1
-
-    def test_a_call_outside_a_unit_of_work_is_refused(self, repo: DjangoUsageRepo) -> None:
-        """What the ORM would otherwise do silently: insert in a transaction of its own, on
-        a connection nobody gives back."""
-        with pytest.raises(RuntimeError, match="no active transaction"):
-            repo.add(make_record())

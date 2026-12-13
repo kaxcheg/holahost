@@ -8,7 +8,8 @@ from holahost_db import retry_on_concurrent_update
 
 from application.dto.documents import DeleteDocumentCmd
 from application.exceptions import NotFoundError
-from application.ports.repos import DocumentsRepoFactory
+from application.ports.owner_scope import OwnerScope
+from application.ports.repos import DocumentsRepo
 from application.ports.uow import UnitOfWork
 from domain.value_objects.document_id import DocumentId
 from domain.value_objects.owner_subject import OwnerSubject
@@ -18,7 +19,8 @@ from domain.value_objects.owner_subject import OwnerSubject
 class DeleteDocumentUseCase:
     """Delete a document and its chunks (cascade) in one locked transaction."""
 
-    documents_repo_factory: DocumentsRepoFactory
+    documents_repo: DocumentsRepo
+    owner_scope: OwnerScope
     uow: UnitOfWork
 
     def execute(self, cmd: DeleteDocumentCmd) -> None:
@@ -38,16 +40,18 @@ class DeleteDocumentUseCase:
         :raises IntegrityError: conscious pass-through.
         """
         doc_id = DocumentId.from_str(cmd.document_id)
-        owner_subject = OwnerSubject(cmd.owner)
-        documents_repo = self.documents_repo_factory(owner_subject)
+        owner = OwnerSubject(cmd.owner)
 
         def _delete() -> None:
             with self.uow:
+                # Inside the retried block: a retry is a new transaction, and the scope
+                # went with the one that was rolled back.
+                self.owner_scope.bind(owner)
                 # Locked: idempotent delete must not race a concurrent
                 # replace/delete on the same document.
-                document = documents_repo.get(doc_id, lock=True)
+                document = self.documents_repo.get(doc_id, lock=True)
                 if document is None:
                     raise NotFoundError
-                documents_repo.delete(doc_id)
+                self.documents_repo.delete(doc_id)
 
         retry_on_concurrent_update(_delete)

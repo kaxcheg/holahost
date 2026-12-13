@@ -192,7 +192,8 @@ def _error_of(response: httpx.Response, envelope: _Envelope | None, origin: str)
     """The error a refused call raises.
 
     401 and 503 come from the services' authentication middleware, ahead of their error handling,
-    with a bare `{"detail": ...}` body — so they are told apart by status alone.
+    and each has one meaning whichever service answers — so they are told apart by status alone,
+    before the envelope is looked at.
     """
     status = response.status_code
     if status == 401:

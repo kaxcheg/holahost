@@ -16,7 +16,8 @@ from application.exceptions import (
 from application.limits import MAX_PARSED_TEXT_LENGTH, MAX_UPLOAD_SIZE, MIN_EXTRACTED_TEXT_CHARS
 from application.ports.embedding import EmbeddingModel
 from application.ports.ingestion import FileParser, TextChunker
-from application.ports.repos import DocumentsRepoFactory
+from application.ports.owner_scope import OwnerScope
+from application.ports.repos import DocumentsRepo
 from application.ports.uow import UnitOfWork
 from domain.entities.chunk import Chunk
 from domain.entities.document import MAX_CHUNKS_PER_DOCUMENT, Document
@@ -35,7 +36,8 @@ class CreateDocumentUseCase:
     parser: FileParser
     chunker: TextChunker
     embedder: EmbeddingModel
-    documents_repo_factory: DocumentsRepoFactory
+    documents_repo: DocumentsRepo
+    owner_scope: OwnerScope
     uow: UnitOfWork
 
     def execute(self, cmd: CreateDocumentCmd) -> DocumentView:
@@ -112,8 +114,8 @@ class CreateDocumentUseCase:
             # internal defect up as the caller's mistake. They stay uncaught and surface as 500.
             raise TooManyChunksError(limit=MAX_CHUNKS_PER_DOCUMENT, actual=len(chunks)) from e
 
-        documents_repo = self.documents_repo_factory(owner)
         with self.uow:
-            documents_repo.add(document)  # no lock: fresh row, nothing to race
+            self.owner_scope.bind(owner)
+            self.documents_repo.add(document)  # no lock: fresh row, nothing to race
 
         return DocumentView.of(document)

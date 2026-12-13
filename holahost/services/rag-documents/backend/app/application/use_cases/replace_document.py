@@ -19,7 +19,8 @@ from application.exceptions import (
 from application.limits import MAX_PARSED_TEXT_LENGTH, MAX_UPLOAD_SIZE, MIN_EXTRACTED_TEXT_CHARS
 from application.ports.embedding import EmbeddingModel
 from application.ports.ingestion import FileParser, TextChunker
-from application.ports.repos import DocumentsRepoFactory
+from application.ports.owner_scope import OwnerScope
+from application.ports.repos import DocumentsRepo
 from application.ports.uow import UnitOfWork
 from domain.entities.chunk import Chunk
 from domain.entities.document import MAX_CHUNKS_PER_DOCUMENT, Document
@@ -38,7 +39,8 @@ class ReplaceDocumentUseCase:
     parser: FileParser
     chunker: TextChunker
     embedder: EmbeddingModel
-    documents_repo_factory: DocumentsRepoFactory
+    documents_repo: DocumentsRepo
+    owner_scope: OwnerScope
     uow: UnitOfWork
 
     def execute(self, cmd: ReplaceDocumentCmd) -> DocumentView:
@@ -69,14 +71,14 @@ class ReplaceDocumentUseCase:
         """
         owner = OwnerSubject(cmd.owner)
         document_id = DocumentId.from_str(cmd.document_id)
-        documents_repo = self.documents_repo_factory(owner)
 
         # Unlocked pre-check: cheap, may be stale — re-verified under lock below,
         # so a false positive here just means wasted pipeline work, not corruption.
         # Still runs inside a transaction — every DocumentsRepo call does —
         # a short one of its own, distinct from the locked write's transaction below.
         with self.uow:
-            existing = documents_repo.get(document_id)
+            self.owner_scope.bind(owner)
+            existing = self.documents_repo.get(document_id)
             if existing is None:
                 raise NotFoundError
 
@@ -122,9 +124,12 @@ class ReplaceDocumentUseCase:
 
         def _write() -> Document:
             with self.uow:
+                # Bound again: this is a second transaction, and each retry of it a
+                # further one — the scope set for the pre-check ended with that one.
+                self.owner_scope.bind(owner)
                 # Locked re-check: guards against a concurrent replace/delete that
                 # landed between the pre-check above and here.
-                document = documents_repo.get(document_id, lock=True)
+                document = self.documents_repo.get(document_id, lock=True)
                 if document is None:
                     raise NotFoundError
                 if new_name is not None:
@@ -138,7 +143,7 @@ class ReplaceDocumentUseCase:
                     raise TooManyChunksError(
                         limit=MAX_CHUNKS_PER_DOCUMENT, actual=len(chunks)
                     ) from e
-                documents_repo.update(document)
+                self.documents_repo.update(document)
                 return document
 
         document = retry_on_concurrent_update(_write)

@@ -3,8 +3,7 @@
 Its peer is `interface/fastapi/dependencies.py`, which composes the same graph over
 SQLAlchemy. The process-wide singletons are the same objects — re-exported from
 `interface/http/singletons.py`, which both stacks share — and what is defined here is what
-only this stack has: the unit of work on Django's connection and the ORM adapters built on
-it.
+only this stack has: the unit of work on Django's connection and the ORM adapters.
 
 Plain functions, called by a view as `dependencies.<name>()`: DRF has no dependency graph
 to resolve them through. Always through the module, never imported by name, so that a test
@@ -15,32 +14,47 @@ from __future__ import annotations
 
 from holahost_django import DjangoUnitOfWork
 
-from application.ports.repos import DocumentsRepoFactory
-from application.ports.vector import VectorSearchFactory
+from application.ports.owner_scope import OwnerScope
+from application.ports.repos import DocumentsRepo
+from application.ports.vector import VectorSearch
 from infrastructure.db.django.documents_repo import DjangoDocumentsRepo
+from infrastructure.db.django.owner_scope import DjangoOwnerScope
 from infrastructure.vector.django_vector_search import DjangoVectorSearch
 from interface.http.singletons import get_chunker, get_embedding_model, get_parser, get_settings
 
 __all__ = [
     "get_chunker",
-    "get_documents_repo_factory",
+    "get_documents_repo",
     "get_embedding_model",
+    "get_owner_scope",
     "get_parser",
     "get_settings",
     "get_uow",
-    "get_vector_search_factory",
+    "get_vector_search",
 ]
 
 
 def get_uow() -> DjangoUnitOfWork:
     """One per request: a view builds it once and hands the same object to the use case
-    and to both adapter factories, which is what makes them share a transaction."""
+    and to the owner scope, which binds the owner on the transaction it opens."""
     return DjangoUnitOfWork()
 
 
-def get_documents_repo_factory(uow: DjangoUnitOfWork) -> DocumentsRepoFactory:
-    return lambda owner: DjangoDocumentsRepo(uow, owner)
+# The three below are annotated with the port each returns, not the adapter: that is where
+# mypy checks the adapter against its protocol.
 
 
-def get_vector_search_factory(uow: DjangoUnitOfWork) -> VectorSearchFactory:
-    return lambda owner: DjangoVectorSearch(uow, owner)
+def get_owner_scope(uow: DjangoUnitOfWork) -> OwnerScope:
+    return DjangoOwnerScope(uow)
+
+
+# The two ORM adapters take no unit of work, unlike their SQLAlchemy peers: the ORM runs on
+# the calling thread's connection, in whatever transaction the use case has open on it.
+
+
+def get_documents_repo() -> DocumentsRepo:
+    return DjangoDocumentsRepo()
+
+
+def get_vector_search() -> VectorSearch:
+    return DjangoVectorSearch()

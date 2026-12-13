@@ -147,10 +147,10 @@ without it the rejection still happens, but nothing downstream runs to record it
 
 Every *per-token* validation failure raises a single `AuthenticationError` (`reason` is for the
 caller's own logging, never for a response body — nothing in this library's own behavior discloses
-it). The platform convention is to map this to `401` with no reason in the body. There is no `403`
-from this library.
+it). The middleware answers it `401 UnauthorizedError`, in the platform's error envelope, with one
+fixed message and empty `details`. There is no `403` from this library.
 
 A JWKS-endpoint outage or malformed response raises `JwksUnavailableError` instead — deliberately
-kept distinct, since it would reject *every* token, not just the one being checked. The platform
-convention maps this to `503`, not `401`: an infra incident must not look like "invalid
-credentials" to callers.
+kept distinct, since it would reject *every* token, not just the one being checked. The middleware
+answers it `503 AuthenticationUnavailableError`, in the same envelope, not `401`: an infra incident
+must not look like "invalid credentials" to callers.

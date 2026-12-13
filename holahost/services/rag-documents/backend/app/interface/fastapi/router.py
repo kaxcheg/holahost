@@ -17,18 +17,20 @@ from holahost_fastapi import bearer_scheme, current_token
 
 from application.ports.embedding import EmbeddingModel
 from application.ports.ingestion import FileParser, TextChunker
-from application.ports.repos import DocumentsRepoFactory
+from application.ports.owner_scope import OwnerScope
+from application.ports.repos import DocumentsRepo
 from application.ports.uow import UnitOfWork
-from application.ports.vector import VectorSearchFactory
+from application.ports.vector import VectorSearch
 from config.settings import Settings
 from interface.fastapi.dependencies import (
     get_chunker,
-    get_documents_repo_factory,
+    get_documents_repo,
     get_embedding_model,
+    get_owner_scope,
     get_parser,
     get_settings,
     get_uow,
-    get_vector_search_factory,
+    get_vector_search,
 )
 from interface.fastapi.error_schemas import (
     INGEST_RESPONSES,
@@ -81,7 +83,8 @@ def create_document(
     file: Annotated[UploadFile, File()],
     name: Annotated[str, Form()],
     token: Annotated[TokenContext, Depends(current_token)],
-    documents_repo_factory: Annotated[DocumentsRepoFactory, Depends(get_documents_repo_factory)],
+    documents_repo: Annotated[DocumentsRepo, Depends(get_documents_repo)],
+    owner_scope: Annotated[OwnerScope, Depends(get_owner_scope)],
     uow: Annotated[UnitOfWork, Depends(get_uow)],
     parser: Annotated[FileParser, Depends(get_parser)],
     chunker: Annotated[TextChunker, Depends(get_chunker)],
@@ -96,7 +99,8 @@ def create_document(
         parser=parser,
         chunker=chunker,
         embedder=embedder,
-        documents_repo_factory=documents_repo_factory,
+        documents_repo=documents_repo,
+        owner_scope=owner_scope,
         uow=uow,
     )
     return DocumentResponse.from_view(view)
@@ -108,7 +112,8 @@ def replace_document(
     document_id: uuid.UUID,
     file: Annotated[UploadFile, File()],
     token: Annotated[TokenContext, Depends(current_token)],
-    documents_repo_factory: Annotated[DocumentsRepoFactory, Depends(get_documents_repo_factory)],
+    documents_repo: Annotated[DocumentsRepo, Depends(get_documents_repo)],
+    owner_scope: Annotated[OwnerScope, Depends(get_owner_scope)],
     uow: Annotated[UnitOfWork, Depends(get_uow)],
     parser: Annotated[FileParser, Depends(get_parser)],
     chunker: Annotated[TextChunker, Depends(get_chunker)],
@@ -125,7 +130,8 @@ def replace_document(
         parser=parser,
         chunker=chunker,
         embedder=embedder,
-        documents_repo_factory=documents_repo_factory,
+        documents_repo=documents_repo,
+        owner_scope=owner_scope,
         uow=uow,
     )
     return DocumentResponse.from_view(view)
@@ -137,8 +143,9 @@ def search_document(
     document_id: uuid.UUID,
     body: SearchRequest,
     token: Annotated[TokenContext, Depends(current_token)],
-    documents_repo_factory: Annotated[DocumentsRepoFactory, Depends(get_documents_repo_factory)],
-    vector_search_factory: Annotated[VectorSearchFactory, Depends(get_vector_search_factory)],
+    documents_repo: Annotated[DocumentsRepo, Depends(get_documents_repo)],
+    owner_scope: Annotated[OwnerScope, Depends(get_owner_scope)],
+    vector_search: Annotated[VectorSearch, Depends(get_vector_search)],
     embedder: Annotated[EmbeddingModel, Depends(get_embedding_model)],
     uow: Annotated[UnitOfWork, Depends(get_uow)],
     settings: Annotated[Settings, Depends(get_settings)],
@@ -148,8 +155,9 @@ def search_document(
         token,
         document_id=str(document_id),
         query=body.query,
-        documents_repo_factory=documents_repo_factory,
-        vector_search_factory=vector_search_factory,
+        documents_repo=documents_repo,
+        owner_scope=owner_scope,
+        vector_search=vector_search,
         embedder=embedder,
         uow=uow,
         settings=settings,
@@ -162,14 +170,16 @@ def get_document(
     request: Request,
     document_id: uuid.UUID,
     token: Annotated[TokenContext, Depends(current_token)],
-    documents_repo_factory: Annotated[DocumentsRepoFactory, Depends(get_documents_repo_factory)],
+    documents_repo: Annotated[DocumentsRepo, Depends(get_documents_repo)],
+    owner_scope: Annotated[OwnerScope, Depends(get_owner_scope)],
     uow: Annotated[UnitOfWork, Depends(get_uow)],
 ) -> DocumentResponse:
     view = operations.get_document(
         request.scope,
         token,
         document_id=str(document_id),
-        documents_repo_factory=documents_repo_factory,
+        documents_repo=documents_repo,
+        owner_scope=owner_scope,
         uow=uow,
     )
     return DocumentResponse.from_view(view)
@@ -180,13 +190,15 @@ def delete_document(
     request: Request,
     document_id: uuid.UUID,
     token: Annotated[TokenContext, Depends(current_token)],
-    documents_repo_factory: Annotated[DocumentsRepoFactory, Depends(get_documents_repo_factory)],
+    documents_repo: Annotated[DocumentsRepo, Depends(get_documents_repo)],
+    owner_scope: Annotated[OwnerScope, Depends(get_owner_scope)],
     uow: Annotated[UnitOfWork, Depends(get_uow)],
 ) -> None:
     operations.delete_document(
         request.scope,
         token,
         document_id=str(document_id),
-        documents_repo_factory=documents_repo_factory,
+        documents_repo=documents_repo,
+        owner_scope=owner_scope,
         uow=uow,
     )

@@ -6,7 +6,8 @@ from dataclasses import dataclass
 
 from application.dto.documents import DocumentView, GetDocumentCmd
 from application.exceptions import NotFoundError
-from application.ports.repos import DocumentsRepoFactory
+from application.ports.owner_scope import OwnerScope
+from application.ports.repos import DocumentsRepo
 from application.ports.uow import UnitOfWork
 from domain.value_objects.document_id import DocumentId
 from domain.value_objects.owner_subject import OwnerSubject
@@ -16,7 +17,8 @@ from domain.value_objects.owner_subject import OwnerSubject
 class GetDocumentUseCase:
     """Read a document's metadata. No file or chunk text is ever returned."""
 
-    documents_repo_factory: DocumentsRepoFactory
+    documents_repo: DocumentsRepo
+    owner_scope: OwnerScope
     uow: UnitOfWork
 
     def execute(self, cmd: GetDocumentCmd) -> DocumentView:
@@ -34,11 +36,12 @@ class GetDocumentUseCase:
             retried — only replace and delete retry on conflict.
         :raises IntegrityError: conscious pass-through.
         """
-        documents_repo = self.documents_repo_factory(OwnerSubject(cmd.owner))
+        owner = OwnerSubject(cmd.owner)
         # No lock: same staleness-accepted trade-off as search. Still runs inside a
         # transaction — every DocumentsRepo call does, uow is the sole boundary.
         with self.uow:
-            document = documents_repo.get(DocumentId.from_str(cmd.document_id))
+            self.owner_scope.bind(owner)
+            document = self.documents_repo.get(DocumentId.from_str(cmd.document_id))
             if document is None:
                 raise NotFoundError
         return DocumentView.of(document)

@@ -567,8 +567,9 @@ the gateway, and the check is entirely on the service's side:
    enough → **403**. For delegated tokens, which carry `act`, the endpoint also checks the calling
    service (`act.sub`) where that matters — protection against a confused deputy.
 
-A 401 response carries no reason in its body, so as not to help an attacker enumerate; the reason
-goes to the log. A 403 means only "the token is valid, the rights are not there" — the 401/403
+A 401 response is the platform's error envelope with the code `UnauthorizedError` and carries no
+reason in its body, so as not to help an attacker enumerate; the reason goes to the log. An
+unavailable JWKS is answered `503 AuthenticationUnavailableError` in the same envelope, never 401. A 403 means only "the token is valid, the rights are not there" — the 401/403
 discipline is a contract with the frontend's interceptor. Inbound validation is offline: it makes no
 calls to auth or its database, and a network call is permitted only in step 4, on key rotation.
 **The exception is outgoing on-behalf-of-user calls:** before calling downstream, a service performs
@@ -1194,8 +1195,10 @@ Written down so that the question does not come back:
 - **Base classes for value objects and entities, and IDs over `uuid.UUID`.** The saving is a dozen
   lines; the price is a shared domain layer across services that are obliged to change for different
   reasons.
-- **A repository base class.** Binding the owner is three lines on top of `bind_rls_owner`; a base
-  class would fix the repository's **set of methods**, and that is different for every service.
+- **A repository base class.** Scoping a transaction to its owner is one `bind_rls_owner` call per
+  transaction, made by the use case through a port of the service's own, and nothing a repository
+  repeats; a base class would fix the repository's **set of methods**, and that is different for
+  every service.
 - **`API_BASE_URL`.** Two lines and the rule "a module with no imports, because the container's
   `HEALTHCHECK` reads it" — importing from a library would break that rule.
 - **The health router.** Eight lines, and what a readiness check consists of differs per service. The

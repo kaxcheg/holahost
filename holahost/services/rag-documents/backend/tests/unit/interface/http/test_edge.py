@@ -15,7 +15,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from holahost_auth import TokenContext
+from holahost_auth import TokenContext, UnauthorizedError
 from holahost_http import (
     ASGIApp,
     Middleware,
@@ -24,7 +24,7 @@ from holahost_http import (
     Scope,
     Send,
     edge_stack,
-    send_json,
+    send_platform_error,
     wrap_in_edge,
 )
 from holahost_http.testing import AsgiClient, JsonRoutes
@@ -72,9 +72,10 @@ class StubAuthMiddleware:
             await self.app(scope, receive, send)
             return
         if not self._accepts:
+            error = UnauthorizedError()
             if self._on_rejected is not None:
-                self._on_rejected(scope, outcome="401", detail="stub rejects")
-            await send_json(send, status=401, content={"detail": "Unauthorized"})
+                self._on_rejected(scope, outcome=error.code, detail="stub rejects")
+            await send_platform_error(scope, receive, send, status=401, error=error)
             return
         scope.setdefault("state", {})["token"] = _TOKEN
         await self.app(scope, receive, send)

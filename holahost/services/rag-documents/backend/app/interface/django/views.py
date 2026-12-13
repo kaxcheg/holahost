@@ -93,7 +93,8 @@ class DocumentsView(APIView):
             parser=dependencies.get_parser(),
             chunker=dependencies.get_chunker(),
             embedder=dependencies.get_embedding_model(),
-            documents_repo_factory=dependencies.get_documents_repo_factory(uow),
+            documents_repo=dependencies.get_documents_repo(),
+            owner_scope=dependencies.get_owner_scope(uow),
             uow=uow,
         )
         return Response(DocumentSerializer(view).data, status=201)
@@ -111,7 +112,8 @@ class DocumentView(APIView):
             edge_scope(request),
             current_token(request),
             document_id=_document_id(document_id),
-            documents_repo_factory=dependencies.get_documents_repo_factory(uow),
+            documents_repo=dependencies.get_documents_repo(),
+            owner_scope=dependencies.get_owner_scope(uow),
             uow=uow,
         )
         return Response(DocumentSerializer(view).data)
@@ -135,7 +137,8 @@ class DocumentView(APIView):
             parser=dependencies.get_parser(),
             chunker=dependencies.get_chunker(),
             embedder=dependencies.get_embedding_model(),
-            documents_repo_factory=dependencies.get_documents_repo_factory(uow),
+            documents_repo=dependencies.get_documents_repo(),
+            owner_scope=dependencies.get_owner_scope(uow),
             uow=uow,
         )
         return Response(DocumentSerializer(view).data)
@@ -146,7 +149,8 @@ class DocumentView(APIView):
             edge_scope(request),
             current_token(request),
             document_id=_document_id(document_id),
-            documents_repo_factory=dependencies.get_documents_repo_factory(uow),
+            documents_repo=dependencies.get_documents_repo(),
+            owner_scope=dependencies.get_owner_scope(uow),
             uow=uow,
         )
         return Response(status=204)
@@ -169,8 +173,9 @@ class DocumentSearchView(APIView):
             current_token(request),
             document_id=canonical_id,
             query=body.validated_data["query"],
-            documents_repo_factory=dependencies.get_documents_repo_factory(uow),
-            vector_search_factory=dependencies.get_vector_search_factory(uow),
+            documents_repo=dependencies.get_documents_repo(),
+            owner_scope=dependencies.get_owner_scope(uow),
+            vector_search=dependencies.get_vector_search(),
             embedder=dependencies.get_embedding_model(),
             uow=uow,
             settings=dependencies.get_settings(),

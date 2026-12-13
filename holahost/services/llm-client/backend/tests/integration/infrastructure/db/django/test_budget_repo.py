@@ -6,7 +6,7 @@ Run on the database the FastAPI stack's migrations built and the Django stack to
 (`django_app`), under the unprivileged role.
 
 The adapters are imported inside fixtures rather than at the top: they import the ORM's
-model, which exists only once Django is set up — and `django_uow` depends on what sets it up.
+model, which exists only once Django is set up — and `django_app` is what sets it up.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from holahost_django import DjangoUnitOfWork
+from holahost_http import ASGIApp
 from holahost_sqlalchemy import SqlAlchemyUnitOfWork
 from tests._support.builders import make_record, make_usage
 
@@ -42,17 +43,19 @@ _CLI_1 = ClientId("cli-1")
 
 
 @pytest.fixture
-def usage_repo(django_uow: DjangoUnitOfWork) -> DjangoUsageRepo:
+def usage_repo(django_app: ASGIApp) -> DjangoUsageRepo:
+    del django_app  # depended on for what it sets up, not for the application
     from infrastructure.db.django.usage_repo import DjangoUsageRepo
 
-    return DjangoUsageRepo(django_uow)
+    return DjangoUsageRepo()
 
 
 @pytest.fixture
-def budget_repo(django_uow: DjangoUnitOfWork) -> DjangoBudgetRepo:
+def budget_repo(django_app: ASGIApp) -> DjangoBudgetRepo:
+    del django_app  # depended on for what it sets up, not for the application
     from infrastructure.db.django.budget_repo import DjangoBudgetRepo
 
-    return DjangoBudgetRepo(django_uow, _CAPS)
+    return DjangoBudgetRepo(_CAPS)
 
 
 def _add(uow: DjangoUnitOfWork, repo: DjangoUsageRepo, *records: UsageRecord) -> None:
