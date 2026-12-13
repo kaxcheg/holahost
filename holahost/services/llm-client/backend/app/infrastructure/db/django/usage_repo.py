@@ -2,22 +2,18 @@
 
 from __future__ import annotations
 
-from holahost_django import DjangoUnitOfWork, translate_db_errors
+from holahost_django import translate_db_errors
 
 from domain.entities.usage_record import UsageRecord
 from infrastructure.db.django.models import UsageRecordRow
 
 
 class DjangoUsageRepo:
-    """Appends through the request's unit of work. No lock: nothing ever competes for a row."""
-
-    def __init__(self, uow: DjangoUnitOfWork) -> None:
-        self._uow = uow
+    """Appends in the transaction the use case has open on the calling thread's connection —
+    the ORM runs there without being handed it, so this adapter holds no unit of work. No
+    lock: nothing ever competes for a row."""
 
     def add(self, record: UsageRecord) -> None:
-        # Asked for before the ORM is touched: outside `with uow:` the insert would not fail
-        # but run in a transaction of its own, on a connection nobody returns to the pool.
-        self._uow.connection()
         row = UsageRecordRow(
             id=record.id,
             request_id=record.request_id,

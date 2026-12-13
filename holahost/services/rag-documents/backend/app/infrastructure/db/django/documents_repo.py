@@ -2,10 +2,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from holahost_django import DjangoUnitOfWork, bind_rls_owner, translate_db_errors
+from holahost_django import translate_db_errors
 
 from application.exceptions import NotFoundError
-from application.ports.repos import DocumentsRepo
 from domain.entities.chunk import Chunk
 from domain.entities.document import Document
 from domain.value_objects.document_id import DocumentId
@@ -50,36 +49,32 @@ def _chunk_row(chunk: Chunk) -> ChunkRow:
     )
 
 
-class DjangoDocumentsRepo(DocumentsRepo):
+class DjangoDocumentsRepo:
     """Adapter for the `DocumentsRepo` port (application/ports/repos.py) over Django ORM —
     persists `Document` rows together with the `Chunk` rows they own: one repo for the
     aggregate, chunks are never written independently.
 
     The same contract, statement for statement, as `SqlAlchemyDocumentsRepo`; what differs
     is how a statement reaches the transaction. The ORM runs on the calling thread's
-    connection implicitly, so nothing here passes one around — but every method begins with
-    `_bind_owner()`, which asks the unit of work for its connection and so refuses to run
-    outside `with uow:`.
+    connection implicitly, so this adapter holds no unit of work and passes no connection
+    around: a statement lands in whatever transaction the use case has open on the thread.
+    Opening one is the use case's — the transaction is where its atomicity, its row lock
+    and its owner scope live — and nothing here checks that it did.
 
-    Owner isolation is enforced by Postgres RLS, bound per call via `_bind_owner()` — no
-    method here filters by owner in its own query.
+    Knows no owner and filters by none in its own queries: isolation is Postgres RLS, on
+    the transaction the use case scoped through `DjangoOwnerScope`. A document that is not
+    the transaction's owner's is invisible to `get`, `update` and `delete`, and refused on
+    `add` by the policy's `WITH CHECK` — an `IntegrityError`.
     """
 
-    _uow: DjangoUnitOfWork  # narrows the inherited attribute for this adapter
-
-    def _bind_owner(self) -> None:
-        bind_rls_owner(self._uow.connection(), self._owner.value)
-
-    def _add_impl(self, document: Document) -> None:
-        if document.owner != self._owner:
-            raise RuntimeError("add() called with mismatched owner")
+    def add(self, document: Document) -> None:
         if document.chunks is None:
             raise RuntimeError("add() called with unset chunks")
         with translate_db_errors():
             DocumentRow.objects.create(**_document_values(document))
             ChunkRow.objects.bulk_create([_chunk_row(c) for c in document.chunks])
 
-    def _get_impl(self, document_id: DocumentId, *, lock: bool) -> Document | None:
+    def get(self, document_id: DocumentId, *, lock: bool = False) -> Document | None:
         rows = DocumentRow.objects.filter(pk=document_id)
         if lock:
             rows = rows.select_for_update()
@@ -87,9 +82,7 @@ class DjangoDocumentsRepo(DocumentsRepo):
             row = rows.first()
         return _document_from_row(row) if row is not None else None
 
-    def _update_impl(self, document: Document) -> None:
-        if document.owner != self._owner:
-            raise RuntimeError("update() called with mismatched owner")
+    def update(self, document: Document) -> None:
         values = _document_values(document)
         del values["id"]
         with translate_db_errors():
@@ -100,7 +93,7 @@ class DjangoDocumentsRepo(DocumentsRepo):
                 ChunkRow.objects.filter(document_id=document.id).delete()
                 ChunkRow.objects.bulk_create([_chunk_row(c) for c in document.chunks])
 
-    def _delete_impl(self, document_id: DocumentId) -> None:
+    def delete(self, document_id: DocumentId) -> None:
         with translate_db_errors():
             # One DELETE on `documents`. The chunks go with it by the foreign key's
             # `ON DELETE CASCADE`, in the database: the model declares `DO_NOTHING`, so the

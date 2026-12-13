@@ -2,16 +2,13 @@
 
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
-from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Protocol
 
-from application.ports.uow import UnitOfWork
 from domain.exceptions import DomainValidationError
 from domain.value_objects.chunk_id import ChunkId
 from domain.value_objects.document_id import DocumentId
 from domain.value_objects.embedding import Embedding
-from domain.value_objects.owner_subject import OwnerSubject
 from domain.value_objects.page_number import PageNumber
 
 
@@ -50,30 +47,21 @@ class SearchHit:
     score: SimilarityScore
 
 
-class VectorSearch(ABC):
+class VectorSearch(Protocol):
     """Cosine-similarity search over one document's chunks — the read side of Chunk,
     where ``DocumentsRepo`` is the write side. Its own port despite ``Chunk`` having no
     repo of its own: it returns a narrow projection (``SearchHit``) and never reconstructs
     the entity, so it is not a chunk repository to fold into the aggregate's.
 
-    ``owner`` is bound at construction, same shape as ``DocumentsRepo``: ``top_k`` calls
-    ``_bind_owner()`` before delegating, so a subclass cannot reach storage unscoped.
+    Knows no owner, on the same terms as ``DocumentsRepo``: the call is made inside an
+    open unit of work whose transaction the use case has scoped (``OwnerScope.bind``).
     """
-
-    def __init__(self, uow: UnitOfWork, owner: OwnerSubject) -> None:
-        self._uow = uow
-        self._owner = owner
-
-    @abstractmethod
-    def _bind_owner(self) -> None:
-        """Scope the active transaction to the owner this search was constructed with."""
-        ...
 
     def top_k(
         self, document_id: DocumentId, query: Embedding, k: int, threshold: float
     ) -> list[SearchHit]:
         """Return up to ``k`` chunks of ``document_id`` most similar to ``query``,
-        scoped to the owner this search was constructed with.
+        within the transaction's owner scope.
 
         Args:
             document_id: The document to search within.
@@ -91,14 +79,4 @@ class VectorSearch(ABC):
             ConcurrentUpdateError: a concurrent write conflicted with this read.
             IntegrityError: a stored invariant was violated (internal defect).
         """
-        self._bind_owner()
-        return self._top_k_impl(document_id, query, k, threshold)
-
-    @abstractmethod
-    def _top_k_impl(
-        self, document_id: DocumentId, query: Embedding, k: int, threshold: float
-    ) -> list[SearchHit]: ...
-
-
-VectorSearchFactory = Callable[[OwnerSubject], VectorSearch]
-"""Builds an owner-bound ``VectorSearch`` — same reasoning as ``DocumentsRepoFactory``."""
+        ...

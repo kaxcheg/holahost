@@ -120,7 +120,10 @@ class TestRefusals:
         assert (error.value.code, error.value.details) == (code, details)
 
     def test_401_is_a_rejected_token(self, httpserver: HTTPServer, http: httpx.Client) -> None:
-        httpserver.expect_request(_URL).respond_with_json({"detail": "Unauthorized"}, status=401)
+        httpserver.expect_request(_URL).respond_with_json(
+            {"error": {"code": "UnauthorizedError", "message": "unauthorized", "details": {}}},
+            status=401,
+        )
         with pytest.raises(TokenRejectedError) as error:
             _fetch(_documents(httpserver, http))
         assert error.value.code == "TokenRejectedError"
@@ -131,7 +134,14 @@ class TestRefusals:
         self, httpserver: HTTPServer, http: httpx.Client
     ) -> None:
         httpserver.expect_request(_URL).respond_with_json(
-            {"detail": "Service Unavailable"}, status=503
+            {
+                "error": {
+                    "code": "AuthenticationUnavailableError",
+                    "message": "authentication unavailable",
+                    "details": {},
+                }
+            },
+            status=503,
         )
         with pytest.raises(ServiceUnreachableError, match="minter"):
             _fetch(_documents(httpserver, http))

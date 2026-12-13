@@ -35,10 +35,12 @@ wrong for this platform, silently:
   must not be able to tell which stack answered, so every one of those is mapped onto the
   platform's `{"error": {code, message, details}}` by `holahost_http.ErrorAnswers` — the
   one mapping both stacks' bindings ask.
-- **The transaction.** Django's connection is per thread and autocommits; a repository
-  called outside a transaction does not fail, it commits statement by statement on a
-  connection nobody returns to the pool. `DjangoUnitOfWork` is the port's one transaction
-  boundary, and a repository asks it for the connection before touching the ORM.
+- **The transaction.** Django's connection is per thread and autocommits: left to itself
+  the ORM commits statement by statement, on a connection it keeps until the request ends.
+  `DjangoUnitOfWork` is the port's one transaction boundary — the block in which a use
+  case's statements are atomic, its row locks are held, and one pooled connection is taken
+  and given back. Opening it is the use case's; an ORM repository runs on the thread's
+  connection and neither holds the unit of work nor checks for one.
 
 ## What it provides
 
@@ -144,21 +146,27 @@ class ThingView(APIView):
         ...
 ```
 
-A repository, owner-bound:
+A transaction scoped to an owner, and a repository inside it:
 
 ```python
-class DjangoThingsRepo:
-    def __init__(self, uow: DjangoUnitOfWork, owner: str) -> None: ...
+with uow:
+    # Once per transaction, before its first statement; the commit or rollback drops it.
+    bind_rls_owner(uow.connection(), owner, setting="app.current_owner")
+    things.get(thing_id)
 
+class DjangoThingsRepo:
     def get(self, thing_id: UUID) -> Thing | None:
-        bind_rls_owner(self._uow.connection(), self._owner, setting="app.current_owner")
         with translate_db_errors():
             row = ThingRow.objects.filter(pk=thing_id).first()
         ...
 ```
 
-`self._uow.connection()` raises outside `with uow:` — which is the point of asking for it
-even where the ORM call that follows does not take a connection.
+The repository takes no unit of work and asks for no connection: the ORM runs on the
+calling thread's connection, in the transaction the use case opened. `uow.connection()` is
+for a statement the ORM has no word for — the `set_config` above — and raises outside
+`with uow:`. That a use case calls its repositories inside a transaction is the use case's
+own contract, and its own tests hold it to that: a fake repository that fails outside an
+open unit of work. No adapter checks it.
 
 ## One schema, two migration tools
 

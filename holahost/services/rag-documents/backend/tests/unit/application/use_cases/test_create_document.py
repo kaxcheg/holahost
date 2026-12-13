@@ -8,6 +8,7 @@ from tests._support.fakes import (
     FakeDocumentsRepo,
     FakeEmbeddingModel,
     FakeFileParser,
+    FakeOwnerScope,
     FakeTextChunker,
     FakeUnitOfWork,
 )
@@ -48,7 +49,8 @@ def _uc(
         ),
         chunker=FakeTextChunker(chunks),
         embedder=FakeEmbeddingModel(make_embedding()),
-        documents_repo_factory=documents_repo or FakeDocumentsRepo(),
+        documents_repo=documents_repo or FakeDocumentsRepo(),
+        owner_scope=FakeOwnerScope(),
         uow=FakeUnitOfWork(),
     )
 

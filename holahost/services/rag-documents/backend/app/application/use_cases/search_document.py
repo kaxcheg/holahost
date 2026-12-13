@@ -7,9 +7,10 @@ from dataclasses import dataclass
 from application.dto.search import SearchCmd, SearchHitView, SearchResult
 from application.exceptions import InvalidPayloadError, NotFoundError
 from application.ports.embedding import EmbeddingModel
-from application.ports.repos import DocumentsRepoFactory
+from application.ports.owner_scope import OwnerScope
+from application.ports.repos import DocumentsRepo
 from application.ports.uow import UnitOfWork
-from application.ports.vector import VectorSearchFactory
+from application.ports.vector import VectorSearch
 from domain.value_objects.document_id import DocumentId
 from domain.value_objects.owner_subject import OwnerSubject
 
@@ -24,9 +25,10 @@ class SearchDocumentUseCase:
     the composition root, the only layer allowed to know `Settings` exists.
     """
 
-    documents_repo_factory: DocumentsRepoFactory
+    documents_repo: DocumentsRepo
     embedder: EmbeddingModel
-    vector_search_factory: VectorSearchFactory
+    vector_search: VectorSearch
+    owner_scope: OwnerScope
     uow: UnitOfWork
     top_k: int
     similarity_threshold: float
@@ -67,20 +69,19 @@ class SearchDocumentUseCase:
         # price of the check and the search sharing one transaction below.
         query_embedding = self.embedder.embed_query(cmd.query)
 
-        documents_repo = self.documents_repo_factory(owner)
-        vector_search = self.vector_search_factory(owner)
-
-        # One transaction for both reads: two would cost two pool checkouts and two
-        # `_bind_owner()` round trips per search against a 500 ms budget, and would
-        # put the check and the search in different snapshots (see `:raises NotFoundError:`).
+        # One transaction for both reads: two would cost two pool checkouts and two owner
+        # bindings per search against a 500 ms budget, and would put the check and the
+        # search in different snapshots (see `:raises NotFoundError:`).
         #
         # No lock: search accepts a stale-but-consistent result during a concurrent
         # replace rather than blocking the hot path. The ownership pre-check only tells
-        # 404 apart from "nothing matched" — RLS scopes `top_k` either way.
+        # 404 apart from "nothing matched" — the transaction's scope covers `top_k` either
+        # way.
         with self.uow:
-            if documents_repo.get(document_id) is None:
+            self.owner_scope.bind(owner)
+            if self.documents_repo.get(document_id) is None:
                 raise NotFoundError
-            hits = vector_search.top_k(
+            hits = self.vector_search.top_k(
                 document_id, query_embedding, self.top_k, self.similarity_threshold
             )
 

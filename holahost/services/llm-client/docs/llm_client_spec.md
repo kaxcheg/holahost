@@ -1242,7 +1242,8 @@ Two different refusals answer `429` and are distinguished by class rather than b
 for today has run out, wait for the window to reset". They must not be merged: the caller's reactions
 differ.
 
-`401` and `403` have no body with a code. Vendor codes and provider messages are passed through in no
+`401` is the platform's `UnauthorizedError`, in the same envelope and with empty `details`; `403`
+has no body with a code. Vendor codes and provider messages are passed through in no
 case — they stay in the logs together with the number of attempts.
 
 The published schemas are assembled from `holahost_fastapi.error_schemas` (`envelope()`, the
@@ -1651,7 +1652,7 @@ metric as health.
 
 | Metric | Source | Where the filter lives | Alarm | Why |
 |---|---|---|---|---|
-| 5xx rate | `outcome = InternalError` or `5*` | the module | yes | the only class that is entirely the service's fault |
+| 5xx rate | `outcome = InternalError`, `AuthenticationUnavailableError` or `5*` | the module | yes | the service's own failures, and the one that is not: tokens cannot be validated at all |
 | p95 of generation duration | `duration_ms` | the service | yes | control of `GENERATION_P95_BUDGET` |
 | Share of the provider's time | `provider_ms` ÷ `duration_ms` | the service | no | how much the service spends on top of the vendor; growth with `provider_ms` unchanged is a regression on our side |
 | Generation success rate | metric math `success ÷ (success + failure)` | the service | yes | catches degradation that no single class of refusal shows |
@@ -1659,7 +1660,7 @@ metric as health.
 | Distribution of `attempts` | `attempts` | the service | no | the provider's health; steady growth is a reason to revisit `RETRY_*` |
 | Provider timeouts | `sum(provider_timeouts)` over the period | the service | no | estimates the spend that bypassed the log (B-12); attempts at the maximum would count `429` and `5xx`, which cost nothing, as well |
 | Pre-flight refusal rate | `preflight_rejected` | the service | no | a noticeable share means the synchronous mode has stopped covering the load — the trigger for E-3 |
-| Authorization refusal rate | `outcome = 401` / `403` | the module | no | a spike means a caller is misconfigured |
+| Authorization refusal rate | `outcome = UnauthorizedError` / `403` | the module | no | a spike means a caller is misconfigured |
 | Limit refusal rate | `outcome = RateLimitExceededError` | the module | no | confirms that `RATE_LIMIT_*` is adequate |
 | Budget refusal rate | `outcome = BudgetExhaustedError` | the service | no | a different refusal with the same `429`; it must not be mixed with the limit |
 | Content refusal rate | `outcome = ContentRefusedError` | the service | no | prompts the models decline: spend that buys no answer, and a signal about what the callers are sending |

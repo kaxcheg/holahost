@@ -305,7 +305,8 @@ class TestFailures:
         assert json.loads(result.stdout)["error"]["code"] == "ConfigurationError"
 
     def test_a_rejected_token_is_exit_10(self, httpserver: HTTPServer) -> None:
-        _expect(httpserver, "DELETE", DOCUMENT, {"detail": "Unauthorized"}, status=401)
+        refused = {"error": {"code": "UnauthorizedError", "message": "unauthorized", "details": {}}}
+        _expect(httpserver, "DELETE", DOCUMENT, refused, status=401)
         result = _run(httpserver, "rm", DOCUMENT_ID)
         assert result.exit_code == 10
         assert "dev-minter token" in result.stderr

@@ -2,35 +2,20 @@
 
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
-from collections.abc import Callable
+from typing import Protocol
 
-from application.ports.uow import UnitOfWork
 from domain.entities.document import Document
 from domain.value_objects.document_id import DocumentId
-from domain.value_objects.owner_subject import OwnerSubject
 
 
-class DocumentsRepo(ABC):
+class DocumentsRepo(Protocol):
     """Persists and reads ``Document`` rows together with the ``Chunk`` rows they own —
     one repo per aggregate, so a chunk is written only as part of its document.
 
-    ``owner`` is bound at construction, not passed per call: every concrete method calls
-    ``_bind_owner()`` before delegating to its ``_*_impl`` hook, leaving a subclass no way
-    to reach storage unscoped. It re-runs on every call because it scopes the
-    *active transaction*, and one repo instance may span several.
+    Knows no owner. Every method is called inside an open unit of work whose transaction
+    the use case has scoped to one (``OwnerScope.bind``), and sees and writes that owner's
+    rows only; "another owner" below means another than the transaction's.
     """
-
-    def __init__(self, uow: UnitOfWork, owner: OwnerSubject) -> None:
-        self._uow = uow
-        self._owner = owner
-
-    @abstractmethod
-    def _bind_owner(self) -> None:
-        """Scope the active transaction to the owner this repo was constructed with,
-        by whatever mechanism the adapter's storage enforces access control with
-        (e.g. Postgres RLS via ``SET LOCAL``)."""
-        ...
 
     def add(self, document: Document) -> None:
         """Insert a new document row together with its chunks (``document.chunks``,
@@ -41,14 +26,10 @@ class DocumentsRepo(ABC):
             ConcurrentUpdateError: a concurrent write conflicted with this write.
             IntegrityError: a stored invariant was violated (internal defect).
         """
-        self._bind_owner()
-        self._add_impl(document)
-
-    @abstractmethod
-    def _add_impl(self, document: Document) -> None: ...
+        ...
 
     def get(self, document_id: DocumentId, *, lock: bool = False) -> Document | None:
-        """Read a document by id, scoped to the owner this repo was constructed with.
+        """Read a document by id, within the transaction's owner scope.
 
         A document owned by a different subject is returned as ``None``, identically
         to a document that does not exist at all. The returned
@@ -68,11 +49,7 @@ class DocumentsRepo(ABC):
             ConcurrentUpdateError: a concurrent write conflicted with this read.
             IntegrityError: a stored invariant was violated (internal defect).
         """
-        self._bind_owner()
-        return self._get_impl(document_id, lock=lock)
-
-    @abstractmethod
-    def _get_impl(self, document_id: DocumentId, *, lock: bool) -> Document | None: ...
+        ...
 
     def update(self, document: Document) -> None:
         """Persist changes to an existing document row.
@@ -92,11 +69,7 @@ class DocumentsRepo(ABC):
                 only reachable as a caller defect (the established call pattern
                 always locks-and-rechecks via ``get(..., lock=True)`` first).
         """
-        self._bind_owner()
-        self._update_impl(document)
-
-    @abstractmethod
-    def _update_impl(self, document: Document) -> None: ...
+        ...
 
     def delete(self, document_id: DocumentId) -> None:
         """Delete a document row and its chunks.
@@ -110,13 +83,4 @@ class DocumentsRepo(ABC):
             NotFoundError: the document does not exist, or belongs to another owner —
                 only reachable as a caller defect (same reasoning as ``update``).
         """
-        self._bind_owner()
-        self._delete_impl(document_id)
-
-    @abstractmethod
-    def _delete_impl(self, document_id: DocumentId) -> None: ...
-
-
-DocumentsRepoFactory = Callable[[OwnerSubject], DocumentsRepo]
-"""Builds an owner-bound ``DocumentsRepo`` — the sole way a use case obtains one
-(constructor injection would fix the owner before it is known, at composition time)."""
+        ...

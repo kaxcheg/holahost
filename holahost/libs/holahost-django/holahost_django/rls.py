@@ -28,8 +28,9 @@ def bind_rls_owner(
     which takes no bind parameter: the caller-derived half never reaches statement text.
     Transaction-scoped, so it is reset by the commit or rollback that ends the block.
 
-    Called on **every** adapter method rather than once per instance: what it scopes is the
-    transaction, and one adapter instance may outlive several.
+    Called once in **every** transaction, before its first statement on a subject's rows:
+    what it scopes is the transaction, so the next one — a retry included — starts
+    unscoped, and an unscoped transaction sees no rows and can write none.
 
     Args:
         connection: The open transaction's connection — ``DjangoUnitOfWork.connection()``.

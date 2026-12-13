@@ -22,13 +22,14 @@ from tests._support.fakes import (
     FakeDocumentsRepo,
     FakeEmbeddingModel,
     FakeFileParser,
+    FakeOwnerScope,
     FakeTextChunker,
     FakeUnitOfWork,
     FakeVectorSearch,
 )
 
-# Matches FakeDocumentsRepo/FakeVectorSearch's own default owner ("user-123") so tests
-# that don't explicitly pass documents/owner still resolve against the same subject.
+# The subject of `make_document()`'s default owner and of `FakeVectorSearch`'s ("user-123"),
+# so tests that pass no owner still resolve against the caller the views scope to.
 _TOKEN = TokenContext(subject="user-123", client_id="cli-1", roles=(), act=None)
 _LONG_ENOUGH_TEXT = "x" * 250  # > MIN_EXTRACTED_TEXT_CHARS (200), so create doesn't 422
 _HEADERS = {"X-Request-ID": "test-request-id"}
@@ -49,10 +50,9 @@ class _Fakes:
             return self.uows[-1]
 
         monkeypatch.setattr(f"{_DEPENDENCIES}.get_uow", get_uow)
-        monkeypatch.setattr(f"{_DEPENDENCIES}.get_documents_repo_factory", lambda uow: self.repo)
-        monkeypatch.setattr(
-            f"{_DEPENDENCIES}.get_vector_search_factory", lambda uow: self.vector_search
-        )
+        monkeypatch.setattr(f"{_DEPENDENCIES}.get_owner_scope", lambda uow: FakeOwnerScope())
+        monkeypatch.setattr(f"{_DEPENDENCIES}.get_documents_repo", lambda: self.repo)
+        monkeypatch.setattr(f"{_DEPENDENCIES}.get_vector_search", lambda: self.vector_search)
         monkeypatch.setattr(
             f"{_DEPENDENCIES}.get_parser",
             lambda: FakeFileParser(fragments=[make_text_fragment(text=_LONG_ENOUGH_TEXT)]),
@@ -103,11 +103,11 @@ class TestCreateDocument:
         }
         assert [document.owner.value for document in fakes.repo.added] == ["user-123"]
 
-    def test_the_use_case_and_the_adapters_share_one_unit_of_work(
+    def test_the_use_case_and_the_owner_scope_share_one_unit_of_work(
         self, client: AsgiClient, fakes: _Fakes
     ) -> None:
         # FastAPI's dependency graph makes this so by itself; a view has to: one `get_uow()`
-        # per request, handed to the use case and to every adapter factory.
+        # per request, handed to the use case and to the owner scope built for it.
         client.post(
             "/api/rag-documents/documents",
             files={"file": ("guide.txt", b"hello world", "text/plain")},

@@ -403,13 +403,16 @@ backend/
     application/
       dto/                  # use-case commands and results, primitives only
       ports/                # Protocols for external dependencies, by group: parsing and chunking,
-                            # embeddings, vector search, repositories, rate limit, unit of work
+                            # embeddings, vector search, repositories, the owner scope, rate
+                            # limit, unit of work
       use_cases/            # orchestration on top of the ports
       exceptions/
     infrastructure/
       db/                   # the storage, once per stack: two folders of one shape
-        sqlalchemy/         # SQLAlchemy Core: the tables, the repositories, Alembic's migrations
-        django/             # Django ORM: the models, the repositories, Django's migrations
+        sqlalchemy/         # SQLAlchemy Core: the tables, the repositories, the owner scope,
+                            # Alembic's migrations
+        django/             # Django ORM: the models, the repositories, the owner scope,
+                            # Django's migrations
       embedding/            # fastembed
       vector/               # pgvector queries, one adapter per stack: sqlalchemy_vector_search,
                             # django_vector_search
@@ -762,8 +765,8 @@ CREATE INDEX idx_chunks_document_id      ON chunks (document_id);
 
 -- Row-Level Security is the only mechanism of owner isolation (§8.0): the repository
 -- does not filter by owner in its own SQL, the binding goes through a transaction-scoped
--- session variable (set_config('app.current_owner', ..., true), set by the adapter
--- before every call). FORCE is mandatory alongside ENABLE — otherwise RLS does not apply
+-- session variable (set_config('app.current_owner', ..., true), set once per transaction
+-- by the use case, through the OwnerScope port). FORCE is mandatory alongside ENABLE — otherwise RLS does not apply
 -- to the table's owning role. A superuser connection bypasses RLS unconditionally, and no
 -- FORCE closes that — what protects against it is the role the application connects as,
 -- not anything in this migration. See §8.0: the environment must keep the DB container's
@@ -796,7 +799,7 @@ CREATE POLICY owner_isolation ON chunks
 | `idx_documents_owner_subject` | it is needed not by search (which goes by `document_id`) but by the ownership check and by a future listing of an owner's documents |
 | Uniqueness of `(document_id, idx)` | it protects the "chunk order without gaps or duplicates" invariant at the database level, not only in the code |
 | FK with `ON DELETE CASCADE` | deleting a document and replacing its content leave no orphaned chunks even if the code has a bug |
-| Row-Level Security instead of filtering in the repository code | a guarantee at the database-engine level, independent of whether a particular repository method (existing or future) remembered to filter by owner — a separate `authorize()` port was considered and rejected (it introduces a race between the check and the write), as was an owner parameter on every repository method (it duplicates what RLS already gives) |
+| Row-Level Security instead of filtering in the repository code | a guarantee at the database-engine level, independent of whether a particular repository method (existing or future) remembered to filter by owner. What a use case does is say whose transaction it is (`OwnerScope`, §8.0) — a scope, not a check: an `authorize()` port that checked before the write was considered and rejected (it introduces a race between the check and the write), as was an owner parameter on every repository method (it duplicates what RLS already gives) |
 
 ### 6.2 How the schema serves the operations
 
@@ -979,8 +982,8 @@ same behind any service of the platform, and they are not part of this service's
 
 | Response | Who | When |
 |---|---|---|
-| `401` `{"detail": "Unauthorized"}` | `holahost-auth` | the token is absent, damaged or rejected |
-| `503` `{"detail": "Service Unavailable"}` | `holahost-auth` | JWKS is unavailable — not an accounts problem |
+| `401 UnauthorizedError` | `holahost-auth` | the token is absent, damaged or rejected |
+| `503 AuthenticationUnavailableError` | `holahost-auth` | JWKS is unavailable — not an accounts problem |
 | `429 RateLimitExceededError` (`retry_after_seconds`) | `holahost-http` | the per-caller limit is exceeded; `Retry-After` is mandatory |
 | `413 PayloadTooLargeError` (`limit`, `actual`) | `holahost-http` | the request body is larger than the transport cap — refused before it is read |
 
@@ -1076,7 +1079,8 @@ that answer `500` mutely (here, `DomainValidationError`). Only `MalformedRequest
 `openapi.json`: the other two are platform responses (the table above), and the service's document
 does not repeat them.
 
-`401` and `503` have no code at all — they answer with `{"detail": "..."}` and belong to the shared
+`401` and `503` are in the same envelope as every other refusal — `UnauthorizedError` and
+`AuthenticationUnavailableError`, both with empty `details` — and belong to the shared
 authorization library. `401` does not disclose the reason (no help for brute-forcing); that goes to
 the log. `503` is an unavailable JWKS: a refusal for every valid token, and returning it as a `401`
 would pass off an incident as a wave of bad credentials. This service does not produce `403`:
@@ -1091,8 +1095,8 @@ Error messages contain no stack traces, file paths or document content.
 
 ### 8.0 Ports
 
-The port types from `application/ports/` are mostly `Protocol`s; `DocumentsRepo`/`VectorSearch` are
-`ABC`s (see below for why). The implementations are in `infrastructure/`, the wiring in `scripts/`.
+The port types from `application/ports/` are `Protocol`s. The implementations are in
+`infrastructure/`, the wiring in `scripts/`.
 
 ```python
 # TextFragment and SimilarityScore belong to the application layer, not to the domain (§4.1):
@@ -1123,17 +1127,27 @@ class EmbeddingModel(Protocol):
     # concurrency: the implementation must be thread-safe — there is one model per process
     #              and the calls arrive from different pool threads (A-9)
 
-class DocumentsRepo(ABC):
-    # The owner is bound once in the constructor, not on every call — authorization is
-    # provided by Postgres Row-Level Security (§6), not by filtering inside the repository.
-    # The public methods are concrete here, in the ABC itself, and call _bind_owner() (a SET
-    # of the current owner for the transaction) before delegating to the _*_impl hook that a
-    # concrete adapter implements — the binding cannot be bypassed through the public API.
-    # (Alternatives were considered and rejected: a separate authorize() port introduces a
-    # TOCTOU between the check and the write; an owner parameter on every method means
-    # filtering in the repository code duplicates what RLS already gives.)
-    def __init__(self, uow: UnitOfWork, owner: OwnerSubject) -> None: ...
+class OwnerScope(Protocol):
+    def bind(self, owner: OwnerSubject) -> None: ...
+    # The service's authorization. The decision is the use case's — it says on whose behalf
+    # a transaction acts; the enforcement is Postgres Row-Level Security (§6), on every
+    # statement the transaction then runs. Neither a use case nor a repository checks or
+    # filters by owner.
+    # Called as the first statement of EVERY transaction that touches a document: the scope
+    # is a SET of the owner for the transaction and ends with it, so a second transaction and
+    # a retried one bind again. Forgetting it fails closed — a transaction with no owner set
+    # sees no rows and can write none (§6) — and the use cases' unit tests refuse a
+    # repository call in a transaction that was not scoped.
+    # A scope, not a check, which is what a port named authorize() would have been: a check
+    # before the write leaves a window between the two for the state to change in (TOCTOU),
+    # and repeats in code what RLS already enforces. An owner parameter on every repository
+    # method was rejected for the second reason alone.
+    # raises: StorageUnavailableError, ConcurrentUpdateError, IntegrityError
+    # lock: none — it touches no row
 
+class DocumentsRepo(Protocol):
+    # Knows no owner: every call is made in a transaction the use case has scoped
+    # (OwnerScope), and sees and writes that owner's rows only.
     def add(self, document: Document) -> None: ...
     def get(self, document_id: DocumentId, *, lock: bool = False) -> Document | None: ...
     def update(self, document: Document) -> None: ...
@@ -1155,10 +1169,6 @@ class DocumentsRepo(ABC):
     #       own. Not needed for reading and search: the transaction itself provides snapshot
     #       consistency.
 
-DocumentsRepoFactory = Callable[[OwnerSubject], DocumentsRepo]
-# The only way to obtain an owner-bound repository: the owner is known only at request time,
-# so a use case takes a factory rather than the repository itself through its constructor.
-
 class SimilarityScore:
     """The cosine similarity of two L2-normalized vectors, in the range [-1, 1]. A value bound
     to the query-chunk pair rather than to the Chunk itself — it does not become its field."""
@@ -1168,11 +1178,9 @@ class SimilarityScore:
 # cosine similarity is computed by pgvector on the database's side (A-2), which is why the port
 # takes a document_id rather than a list of chunks. A port of its own rather than a method on
 # DocumentsRepo: it returns a narrow projection (SearchHit) and never reconstructs the entity.
-class VectorSearch(ABC):
-    # The owner is bound the same way as in DocumentsRepo — the same RLS mechanism (§6), the
-    # same _bind_owner()-before-the-hook pattern.
-    def __init__(self, uow: UnitOfWork, owner: OwnerSubject) -> None: ...
-
+class VectorSearch(Protocol):
+    # Knows no owner, like DocumentsRepo: the search runs in the transaction the use case
+    # has scoped (OwnerScope) and sees that owner's chunks only.
     def top_k(self, document_id: DocumentId, query: Embedding,
               k: int, threshold: float) -> list[SearchHit]: ...
     # SearchHit = (chunk_id: ChunkId, text: str, page: PageNumber, score: SimilarityScore)
@@ -1183,9 +1191,6 @@ class VectorSearch(ABC):
     # lock: none is taken; a search does not block on a concurrent replacement of the document —
     #       a concurrent replacement is visible atomically: before its commit the search returns
     #       the previous set of chunks, after it the new one, and there is never a mixture
-
-VectorSearchFactory = Callable[[OwnerSubject], VectorSearch]
-# the same rationale as for DocumentsRepoFactory above
 
 class UnitOfWork(Protocol):
     def __enter__(self) -> "UnitOfWork": ...
@@ -1294,7 +1299,7 @@ document representation, shared by creation, replacement and reading; primitives
 | 1.9 | `DocumentId.new() -> document_id` | the id is needed up front — the chunks need it before a `Document` can be created (the next step requires a ready list of chunks) |
 | 1.10 | `Chunk.create(document_id, index, fragment, embedding) -> Chunk` for each | `index` is the position in the fragment list |
 | 1.11 | `Document.create(document_id, owner, name, mime, chunks) -> Document` | the entity's invariants — including "every chunk.document_id == document_id" — are checked right here |
-| 1.12 | `documents_repo = DocumentsRepoFactory(owner)`; `with UnitOfWork(): documents_repo.add(document)` | one transaction, one call — `document.chunks` are written together with the document itself; an error means a rollback and the document does not exist |
+| 1.12 | `with UnitOfWork(): owner_scope.bind(owner); documents_repo.add(document)` | one transaction, one call — `document.chunks` are written together with the document itself; an error means a rollback and the document does not exist |
 | 1.13 | `DocumentView.of(document)` | |
 
 ### 8.3 UC-R2 "Replace a document"
@@ -1303,10 +1308,10 @@ document representation, shared by creation, replacement and reading; primitives
 
 | # | Module and call | What happens |
 |---|---|---|
-| 2.1 | `documents_repo = DocumentsRepoFactory(owner)`; `documents_repo.get(document_id)` — without a lock | `None` → `NotFoundError` (someone else's and non-existent are indistinguishable). A cheap check before the pipeline, so that the embedding is not computed for nothing |
+| 2.1 | `with UnitOfWork(): owner_scope.bind(owner); documents_repo.get(document_id)` — without a lock | `None` → `NotFoundError` (someone else's and non-existent are indistinguishable). A cheap check before the pipeline, so that the embedding is not computed for nothing |
 | 2.2–2.7 | steps 1.1, 1.3–1.8, then `Chunk.create(document_id, ...)` for each (`document_id` already exists — the document does) | the same pipeline up to the point the transaction opens |
 | 2.8 | `document.rename(new_name)` / `document.replace_content(mime_type, new_chunks)` | an update of the entity's mutable fields; `replace_content` replaces the whole set of chunks and checks their invariants the same way `Document.create` does |
-| 2.9 | `with UnitOfWork(): documents_repo.get(document_id, lock=True)` | the lock is taken **after** the pipeline, so the transaction is short (A-6). The repeated check is mandatory: the document could have been deleted or replaced while the embeddings were being computed; `None` → `NotFoundError` |
+| 2.9 | `with UnitOfWork(): owner_scope.bind(owner); documents_repo.get(document_id, lock=True)` | a second transaction, so the owner is bound again — and once more on each retry of it. The lock is taken **after** the pipeline, so the transaction is short (A-6). The repeated check is mandatory: the document could have been deleted or replaced while the embeddings were being computed; `None` → `NotFoundError` |
 | 2.10 | in the same transaction: `documents_repo.update(document)` | one call — `document.chunks` (set at step 2.8) replace the old chunks wholesale inside that same method; a second concurrent replacement waits on the lock and then works with the new state; a concurrent search sees the previous version until the commit |
 | 2.11 | `DocumentView.of(document)` | the `document_id` is unchanged |
 
@@ -1316,10 +1321,10 @@ document representation, shared by creation, replacement and reading; primitives
 
 | # | Module and call | What happens |
 |---|---|---|
-| 3.1 | `documents_repo = DocumentsRepoFactory(owner)`; `documents_repo.get(document_id)` | `None` → `NotFoundError` |
+| 3.1 | `owner_scope.bind(owner)`; `documents_repo.get(document_id)` | `None` → `NotFoundError` |
 | 3.2 | validation of `cmd.query`'s length | otherwise `InvalidPayloadError` |
 | 3.3 | `EmbeddingModel.embed_query(cmd.query) -> Embedding` | the same model as on ingest |
-| 3.4 | `vector_search = VectorSearchFactory(owner)`; `vector_search.top_k(document_id, vector, SEARCH_TOP_K, SIMILARITY_THRESHOLD) -> list[SearchHit]` | one SQL query, with the document filter and the threshold inside it |
+| 3.4 | `vector_search.top_k(document_id, vector, SEARCH_TOP_K, SIMILARITY_THRESHOLD) -> list[SearchHit]` | one SQL query, with the document filter and the threshold inside it; in the transaction of step 3.1, under the owner bound there |
 | 3.5 | `SearchResult(hits)` | an empty list is a valid result |
 
 ### 8.5 UC-R4 and UC-R5
@@ -1328,7 +1333,7 @@ document representation, shared by creation, replacement and reading; primitives
 representation.
 `DeleteDocumentUseCase.execute(cmd: DeleteDocumentCmd) -> None` — in a single transaction,
 `documents_repo.get(..., lock=True)`, `None` → `NotFoundError`, then `documents_repo.delete(...)`
-(`documents_repo` is obtained from `DocumentsRepoFactory(owner)`, as in UC-R2/UC-R3).
+(the transaction is scoped with `owner_scope.bind(owner)` first, as in UC-R2/UC-R3).
 `GetDocumentCmd`/`DeleteDocumentCmd = (document_id: str, owner: str)` — they are set apart as separate
 DTOs for uniformity with the Cmd pattern of UC-R1–UC-R3, not because there are more than two
 parameters here.
@@ -1539,13 +1544,13 @@ They answer the question "is the service healthy and within its budgets?".
 
 | Metric | Source | Where the filter is | Alarm | Why |
 |---|---|---|---|---|
-| 5xx rate | `outcome = InternalError` or `5*` | the module | yes | the only class that is entirely the service's fault |
+| 5xx rate | `outcome = InternalError`, `AuthenticationUnavailableError` or `5*` | the module | yes | the service's own failures, and the one that is not: tokens cannot be validated at all |
 | ingest p95 duration | `duration_ms` where `route = POST /documents` | the service | yes, `extended_statistic = p95` | keeping `INGESTION_P95_BUDGET` in check |
 | search p95 duration | `duration_ms` where `route = POST /documents/{id}/search` | the service | yes | keeping `SEARCH_P95_BUDGET` in check |
 | ingest success rate | metric math `success / (success + failure)` | the service | yes | catches a degradation that no single error class shows |
 | search success rate | the same over the search routes | the service | yes | likewise |
 | ingest breakdown by stage | `stage_ms.{parse,chunk,embed,persist}` | the service | no | shows what the budget runs into before it is exceeded |
-| authorization refusal rate | `outcome = 401` / `403` | the module | no | a spike means the caller is configured wrongly, or brute force |
+| authorization refusal rate | `outcome = UnauthorizedError` / `403` | the module | no | a spike means the caller is configured wrongly, or brute force |
 | limit refusal rate | `outcome = RateLimitExceededError` | the module | no | confirms that `RATE_LIMIT_*` is adequate |
 | size refusal rate | `outcome = UploadTooLargeError` / `PayloadTooLargeError` | the service | no | tells "ran into the application limit" from "ran into the transport one", that is, into different numbers of §7.6 |
 | file-type refusal rate | `outcome = UnsupportedMediaTypeError` | the service | no | growth means the caller sends a format that is not in the whitelist |

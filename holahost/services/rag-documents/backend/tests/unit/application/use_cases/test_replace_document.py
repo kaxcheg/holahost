@@ -10,6 +10,7 @@ from tests._support.fakes import (
     FakeDocumentsRepo,
     FakeEmbeddingModel,
     FakeFileParser,
+    FakeOwnerScope,
     FakeTextChunker,
     FakeUnitOfWork,
 )
@@ -30,6 +31,7 @@ from application.ports.ingestion import TextFragment
 from application.use_cases.replace_document import ReplaceDocumentUseCase
 from domain.entities.document import MAX_CHUNKS_PER_DOCUMENT, Document
 from domain.value_objects.document_id import DocumentId
+from domain.value_objects.owner_subject import OwnerSubject
 from domain.value_objects.page_number import PageNumber
 
 _FRAGMENT = TextFragment(text="x" * 250, page=PageNumber(1))
@@ -40,12 +42,14 @@ def _uc(
     *,
     fragments: list[TextFragment] | None = None,
     chunks: list[TextFragment] | None = None,
+    owner_scope: FakeOwnerScope | None = None,
 ) -> ReplaceDocumentUseCase:
     return ReplaceDocumentUseCase(
         parser=FakeFileParser(fragments if fragments is not None else [_FRAGMENT]),
         chunker=FakeTextChunker(chunks),
         embedder=FakeEmbeddingModel(make_embedding()),
-        documents_repo_factory=documents_repo,
+        documents_repo=documents_repo,
+        owner_scope=owner_scope or FakeOwnerScope(),
         uow=FakeUnitOfWork(),
     )
 
@@ -177,31 +181,35 @@ class TestReplaceDocumentUseCase:
                 super().__init__([existing])
                 self._locked_gets = 0
 
-            def _get_impl(self, document_id: DocumentId, *, lock: bool) -> Document | None:
+            def get(self, document_id: DocumentId, *, lock: bool = False) -> Document | None:
                 if lock:
                     self._locked_gets += 1
                     if self._locked_gets == 1:
                         raise ConcurrentUpdateError
-                return super()._get_impl(document_id, lock=lock)
+                return super().get(document_id, lock=lock)
 
         documents_repo = _FlakyDocumentsRepo()
+        owner_scope = FakeOwnerScope()
         cmd = ReplaceDocumentCmd(
             document_id=str(existing.id),
             owner="user-123",
             content=b"x",
             mime_type="application/pdf",
         )
-        view = _uc(documents_repo).execute(cmd)
+        view = _uc(documents_repo, owner_scope=owner_scope).execute(cmd)
         assert view.document_id == str(existing.id)
+        # Three transactions — the pre-check, the write that conflicted, the write that
+        # went through — and each was scoped for itself.
+        assert owner_scope.bound == [OwnerSubject("user-123")] * 3
 
     def test_gives_up_after_two_retries(self) -> None:
         existing = make_document(owner="user-123", chunk_count=1)
 
         class _AlwaysConflictingDocumentsRepo(FakeDocumentsRepo):
-            def _get_impl(self, document_id: DocumentId, *, lock: bool) -> Document | None:
+            def get(self, document_id: DocumentId, *, lock: bool = False) -> Document | None:
                 if lock:
                     raise ConcurrentUpdateError
-                return super()._get_impl(document_id, lock=lock)
+                return super().get(document_id, lock=lock)
 
         documents_repo = _AlwaysConflictingDocumentsRepo([existing])
         cmd = ReplaceDocumentCmd(
@@ -230,10 +238,10 @@ class TestReplaceDocumentUseCase:
         existing = make_document(owner="user-123", chunk_count=1)
 
         class _DeletedBeforeLockDocumentsRepo(FakeDocumentsRepo):
-            def _get_impl(self, document_id: DocumentId, *, lock: bool) -> Document | None:
+            def get(self, document_id: DocumentId, *, lock: bool = False) -> Document | None:
                 if lock:
                     return None
-                return super()._get_impl(document_id, lock=lock)
+                return super().get(document_id, lock=lock)
 
         documents_repo = _DeletedBeforeLockDocumentsRepo([existing])
         cmd = ReplaceDocumentCmd(
@@ -260,7 +268,8 @@ class TestInvalidNameIsRejectedBeforeAnyWork:
         chunker = FakeTextChunker()
         embedder = FakeEmbeddingModel(make_embedding())
         use_case = ReplaceDocumentUseCase(
-            documents_repo_factory=FakeDocumentsRepo([existing]),
+            documents_repo=FakeDocumentsRepo([existing]),
+            owner_scope=FakeOwnerScope(),
             parser=parser,
             chunker=chunker,
             embedder=embedder,

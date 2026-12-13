@@ -33,9 +33,10 @@ from holahost_sqlalchemy import SqlAlchemyUnitOfWork
 from jwt.algorithms import RSAAlgorithm
 from sqlalchemy import Engine, create_engine, text
 from testcontainers.community.postgres import PostgresContainer
-from tests._support.db import build_test_uow
+from tests._support.db import AsOwner, build_test_uow, owner_transaction
 from tests._support.migrate import run_migrate, superuser_env
 
+from infrastructure.db.sqlalchemy.owner_scope import SqlAlchemyOwnerScope
 from scripts.provision_app_role import provision
 
 # A dedicated, unprivileged role for integration tests. testcontainers' default
@@ -124,6 +125,17 @@ def uow(pg_dsn: str) -> Iterator[SqlAlchemyUnitOfWork]:
         yield unit
     finally:
         unit.dispose()
+
+
+@pytest.fixture
+def as_owner(uow: SqlAlchemyUnitOfWork) -> AsOwner:
+    """`with as_owner("user-1"):` — a transaction of `uow` scoped to that owner.
+
+    The SQLAlchemy stack's, like `uow` itself; a module that tests the Django adapters
+    shadows both.
+    """
+    scope = SqlAlchemyOwnerScope(uow)
+    return lambda owner: owner_transaction(uow, scope, owner)
 
 
 @pytest.fixture(scope="session")

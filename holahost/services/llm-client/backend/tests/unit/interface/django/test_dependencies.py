@@ -28,23 +28,24 @@ def _use_cases_of(requests: int) -> list[GenerateUseCase]:
 
 
 class TestTheUseCaseOfARequest:
-    def test_its_repositories_read_through_the_request_s_one_unit_of_work(
+    def test_it_is_built_over_this_stack_s_repositories_and_unit_of_work(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # One transaction per request: two units of work would have the budget read and the
-        # usage write in different transactions.
+        # The repositories hold no unit of work to compare with the use case's: the ORM runs
+        # on the request thread's connection, in the transaction the use case opens on it.
         set_settings_env(monkeypatch)
         monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
 
         [use_case] = _use_cases_of(1)
+
+        from holahost_django import DjangoUnitOfWork
 
         from infrastructure.db.django.budget_repo import DjangoBudgetRepo
         from infrastructure.db.django.usage_repo import DjangoUsageRepo
 
         assert isinstance(use_case.budget_repo, DjangoBudgetRepo)
         assert isinstance(use_case.usage_repo, DjangoUsageRepo)
-        assert use_case.budget_repo._uow is use_case.uow
-        assert use_case.usage_repo._uow is use_case.uow
+        assert isinstance(use_case.uow, DjangoUnitOfWork)
 
     def test_a_new_request_gets_a_new_unit_of_work(self, monkeypatch: pytest.MonkeyPatch) -> None:
         set_settings_env(monkeypatch)

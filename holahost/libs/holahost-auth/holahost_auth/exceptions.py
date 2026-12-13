@@ -1,4 +1,35 @@
-"""Exceptions raised by holahost-auth."""
+"""Exceptions raised by holahost-auth, and the two errors its middleware answers with.
+
+Two pairs, kept apart on purpose. ``AuthenticationError`` and ``JwksUnavailableError`` are
+what validation raises: each carries a ``reason``, which is for the log. ``UnauthorizedError``
+and ``AuthenticationUnavailableError`` are what a caller is told: platform errors, written in
+the platform's envelope, each with one fixed message — so the reason has no path to a
+response body.
+"""
+
+from holahost_http import PlatformError
+
+
+class UnauthorizedError(PlatformError):
+    """What a caller whose token failed validation is told — ``401``, and nothing about why.
+
+    One identity for every ``AuthenticationError``: a missing token, a bad signature and an
+    expired one must look alike from outside.
+    """
+
+    def __init__(self) -> None:
+        super().__init__("unauthorized")
+
+
+class AuthenticationUnavailableError(PlatformError):
+    """What a caller is told when no token can be validated at all — ``503``.
+
+    The wire identity of ``JwksUnavailableError``, and distinct from ``UnauthorizedError``
+    for the same reason: the caller's token may be perfectly good.
+    """
+
+    def __init__(self) -> None:
+        super().__init__("authentication unavailable")
 
 
 class AuthenticationError(Exception):

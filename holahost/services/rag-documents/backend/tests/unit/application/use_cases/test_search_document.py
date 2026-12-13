@@ -9,6 +9,7 @@ from tests._support.builders import make_document, make_embedding
 from tests._support.fakes import (
     FakeDocumentsRepo,
     FakeEmbeddingModel,
+    FakeOwnerScope,
     FakeUnitOfWork,
     FakeVectorSearch,
 )
@@ -20,6 +21,7 @@ from application.use_cases.search_document import SearchDocumentUseCase
 from domain.value_objects.chunk_id import ChunkId
 from domain.value_objects.document_id import DocumentId
 from domain.value_objects.embedding import Embedding
+from domain.value_objects.owner_subject import OwnerSubject
 from domain.value_objects.page_number import PageNumber
 
 # The values every infra/envs/<env>/.env carries, so these tests read the way production
@@ -38,11 +40,13 @@ def _uc(
     max_query_length: int = MAX_QUERY_LENGTH,
     uow: FakeUnitOfWork | None = None,
     embedder: FakeEmbeddingModel | None = None,
+    owner_scope: FakeOwnerScope | None = None,
 ) -> SearchDocumentUseCase:
     return SearchDocumentUseCase(
-        documents_repo_factory=documents_repo,
+        documents_repo=documents_repo,
         embedder=embedder or FakeEmbeddingModel(make_embedding()),
-        vector_search_factory=vector_search or FakeVectorSearch(),
+        vector_search=vector_search or FakeVectorSearch(),
+        owner_scope=owner_scope or FakeOwnerScope(),
         uow=uow or FakeUnitOfWork(),
         top_k=top_k,
         similarity_threshold=similarity_threshold,
@@ -108,7 +112,7 @@ class TestSearchDocumentUseCase:
         captured: dict[str, object] = {}
 
         class _CapturingVectorSearch(FakeVectorSearch):
-            def _top_k_impl(
+            def top_k(
                 self, document_id: DocumentId, query: Embedding, k: int, threshold: float
             ) -> list[SearchHit]:
                 captured["k"] = k
@@ -130,18 +134,21 @@ class TestSearchDocumentUseCase:
 
 class TestOneTransactionOneSnapshot:
     """The ownership check and the search share a transaction — see the use case's
-    `:raises NotFoundError:`. Two transactions cost two pool checkouts and two
-    `_bind_owner()` round trips per search, and left a document deleted between them
-    answering `200 {"chunks": []}` instead of `404`."""
+    `:raises NotFoundError:`. Two transactions cost two pool checkouts and two owner
+    bindings per search, and left a document deleted between them answering
+    `200 {"chunks": []}` instead of `404`."""
 
     def test_both_reads_run_in_one_transaction(self) -> None:
         existing = make_document(owner="user-123")
         uow = FakeUnitOfWork()
+        owner_scope = FakeOwnerScope()
         cmd = SearchCmd(document_id=str(existing.id), owner="user-123", query="q")
 
-        _uc(FakeDocumentsRepo([existing]), uow=uow).execute(cmd)
+        _uc(FakeDocumentsRepo([existing]), uow=uow, owner_scope=owner_scope).execute(cmd)
 
         assert (uow.commits, uow.rollbacks) == (1, 0)
+        # One binding covers the ownership check and the search alike.
+        assert owner_scope.bound == [OwnerSubject("user-123")]
 
     def test_missing_document_rolls_the_transaction_back(self) -> None:
         uow = FakeUnitOfWork()

@@ -7,8 +7,7 @@ from types import TracebackType
 from holahost_http import RateLimitExceededError
 
 from application.ports.ingestion import TextFragment
-from application.ports.repos import DocumentsRepo
-from application.ports.vector import SearchHit, VectorSearch
+from application.ports.vector import SearchHit
 from domain.entities.document import Document
 from domain.value_objects.document_id import DocumentId
 from domain.value_objects.embedding import Embedding
@@ -31,6 +30,25 @@ def _require_open_unit_of_work(port: str) -> None:
             f"{port} call outside an open UnitOfWork — every call must run "
             "inside an explicit `with uow:`"
         )
+
+
+def _transaction_owner(port: str) -> OwnerSubject:
+    """The owner the open transaction was scoped to — failing loudly when there is none.
+
+    The second rule these fakes protect: a transaction is scoped with ``OwnerScope.bind``
+    before anything in it touches a document, and scoped *again* in the next transaction.
+    Against a real database a use case that forgot would fail closed — every document
+    "not found" — which a unit suite built on fakes that knew the owner anyway would never
+    notice.
+    """
+    _require_open_unit_of_work(port)
+    owner = FakeUnitOfWork.scoped_owner()
+    if owner is None:
+        raise AssertionError(
+            f"{port} call in a transaction no owner was bound to — every transaction "
+            "begins with `owner_scope.bind(owner)`"
+        )
+    return owner
 
 
 class FakeFileParser:
@@ -80,70 +98,65 @@ class FakeEmbeddingModel:
         return self._embedding
 
 
-class FakeDocumentsRepo(DocumentsRepo):
-    """In-memory ``DocumentsRepo``, owner bound at construction like the real
-    adapter — defaults to ``_DEFAULT_OWNER`` since every command in this test suite
-    uses that owner, so most call sites never need to pass one explicitly.
+class FakeOwnerScope:
+    """``OwnerScope`` fake: scopes the open ``FakeUnitOfWork`` and records every binding.
 
-    Also implements ``DocumentsRepoFactory`` via ``__call__``, which **rebinds** the
-    owner exactly as the real factory does by constructing a repo for it. Returning
-    ``self`` while ignoring the argument would make the owner-scoping contract
-    untestable: a use case that asked the factory for the wrong subject would get a
-    repo scoped to the right one anyway, and the isolation rule would hold only in
-    comments.
+    ``bound`` has one entry per transaction a use case scoped, in order — which is how a
+    test pins that a second transaction, or a retried one, was bound again.
     """
 
-    def __init__(
-        self,
-        documents: list[Document] | None = None,
-        *,
-        owner: OwnerSubject = _DEFAULT_OWNER,
-        uow: FakeUnitOfWork | None = None,
-    ) -> None:
-        super().__init__(uow=uow or FakeUnitOfWork(), owner=owner)
+    def __init__(self) -> None:
+        self.bound: list[OwnerSubject] = []
+
+    def bind(self, owner: OwnerSubject) -> None:
+        _require_open_unit_of_work("OwnerScope")
+        FakeUnitOfWork.scope_to(owner)
+        self.bound.append(owner)
+
+
+class FakeDocumentsRepo:
+    """In-memory ``DocumentsRepo``. Knows no owner, like the real adapters: every method
+    acts within the owner the open transaction was scoped to, and refuses to run in one
+    that was never scoped (``_transaction_owner``).
+
+    No real RLS to simulate — the methods filter against the transaction's owner directly.
+    """
+
+    def __init__(self, documents: list[Document] | None = None) -> None:
         self._by_id: dict[DocumentId, Document] = {d.id: d for d in (documents or [])}
         self.added: list[Document] = []
         self.updated: list[Document] = []
         self.deleted: list[DocumentId] = []
-        self.factory_owners: list[OwnerSubject] = []
 
-    def __call__(self, owner: OwnerSubject) -> DocumentsRepo:
-        self.factory_owners.append(owner)
-        self._owner = owner
-        return self
-
-    def _bind_owner(self) -> None:
-        # No real RLS to simulate — filtering below is against self._owner directly.
-        # What this does enforce is the other half of the contract: every repository
-        # call runs inside an explicit `with uow:`.
-        _require_open_unit_of_work("DocumentsRepo")
-
-    def _add_impl(self, document: Document) -> None:
-        assert document.owner == self._owner, "add() called with mismatched owner"
+    def add(self, document: Document) -> None:
+        owner = _transaction_owner("DocumentsRepo")
+        assert document.owner == owner, "add() of another owner's document"
         self._by_id[document.id] = document
         self.added.append(document)
 
-    def _get_impl(self, document_id: DocumentId, *, lock: bool) -> Document | None:
+    def get(self, document_id: DocumentId, *, lock: bool = False) -> Document | None:
+        owner = _transaction_owner("DocumentsRepo")
         document = self._by_id.get(document_id)
-        if document is None or document.owner != self._owner:
+        if document is None or document.owner != owner:
             return None
         return document
 
-    def _update_impl(self, document: Document) -> None:
-        assert document.owner == self._owner, "update() called with mismatched owner"
+    def update(self, document: Document) -> None:
+        owner = _transaction_owner("DocumentsRepo")
+        assert document.owner == owner, "update() of another owner's document"
         self._by_id[document.id] = document
         self.updated.append(document)
 
-    def _delete_impl(self, document_id: DocumentId) -> None:
+    def delete(self, document_id: DocumentId) -> None:
+        _transaction_owner("DocumentsRepo")
         self._by_id.pop(document_id, None)
         self.deleted.append(document_id)
 
 
-class FakeVectorSearch(VectorSearch):
-    """Returns a preset list of hits for the owner they were registered under, and
-    nothing for anyone else. Owner bound at construction and rebound by ``__call__``,
-    exactly like ``FakeDocumentsRepo`` and for the same reason: hits returned
-    regardless of ``owner`` would make the isolation contract unfalsifiable.
+class FakeVectorSearch:
+    """Returns a preset list of hits in a transaction scoped to the owner they were
+    registered under (``owner``), and nothing in anyone else's: hits returned whatever the
+    scope would make the isolation contract unfalsifiable.
 
     Records every call, so a test can pin what the use case actually asked for —
     ``document_id``, ``k`` and ``threshold`` included."""
@@ -153,27 +166,17 @@ class FakeVectorSearch(VectorSearch):
         hits: list[SearchHit] | None = None,
         *,
         owner: OwnerSubject = _DEFAULT_OWNER,
-        uow: FakeUnitOfWork | None = None,
     ) -> None:
-        super().__init__(uow=uow or FakeUnitOfWork(), owner=owner)
         self._hits = hits if hits is not None else []
         self._hits_owner = owner
-        self.factory_owners: list[OwnerSubject] = []
         self.calls: list[tuple[DocumentId, int, float]] = []
 
-    def __call__(self, owner: OwnerSubject) -> VectorSearch:
-        self.factory_owners.append(owner)
-        self._owner = owner
-        return self
-
-    def _bind_owner(self) -> None:
-        _require_open_unit_of_work("VectorSearch")
-
-    def _top_k_impl(
+    def top_k(
         self, document_id: DocumentId, query: Embedding, k: int, threshold: float
     ) -> list[SearchHit]:
+        owner = _transaction_owner("VectorSearch")
         self.calls.append((document_id, k, threshold))
-        if self._owner != self._hits_owner:
+        if owner != self._hits_owner:
             # What RLS does in production: another subject's chunks are simply not
             # visible, and an empty result is a valid, non-error outcome.
             return []
@@ -203,9 +206,14 @@ class FakeUnitOfWork:
     particular object": a unit test has exactly one unit of work in play, and keying
     the check on identity would mean threading it through all ~40 fake constructions
     to assert something none of them is actually about.
+
+    The owner a transaction was scoped to is kept the same way and for the same reason,
+    and is dropped when the transaction ends — as the real scope is, by the commit or
+    rollback — so that a second transaction has to be scoped again.
     """
 
     _open = 0
+    _scoped_owner: OwnerSubject | None = None
 
     def __init__(self) -> None:
         self.commits = 0
@@ -214,6 +222,14 @@ class FakeUnitOfWork:
     @classmethod
     def any_open(cls) -> bool:
         return cls._open > 0
+
+    @classmethod
+    def scope_to(cls, owner: OwnerSubject) -> None:
+        cls._scoped_owner = owner
+
+    @classmethod
+    def scoped_owner(cls) -> OwnerSubject | None:
+        return cls._scoped_owner
 
     def __enter__(self) -> FakeUnitOfWork:
         FakeUnitOfWork._open += 1
@@ -226,6 +242,7 @@ class FakeUnitOfWork:
         traceback: TracebackType | None,
     ) -> None:
         FakeUnitOfWork._open -= 1
+        FakeUnitOfWork._scoped_owner = None
         if exc_type is None:
             self.commits += 1
         else:

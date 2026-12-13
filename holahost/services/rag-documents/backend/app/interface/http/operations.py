@@ -32,9 +32,10 @@ from application.dto.documents import (
 from application.dto.search import SearchCmd, SearchResult
 from application.ports.embedding import EmbeddingModel
 from application.ports.ingestion import FileParser, TextChunker, TextFragment
-from application.ports.repos import DocumentsRepoFactory
+from application.ports.owner_scope import OwnerScope
+from application.ports.repos import DocumentsRepo
 from application.ports.uow import UnitOfWork
-from application.ports.vector import VectorSearchFactory
+from application.ports.vector import VectorSearch
 from application.use_cases.create_document import CreateDocumentUseCase
 from application.use_cases.delete_document import DeleteDocumentUseCase
 from application.use_cases.get_document import GetDocumentUseCase
@@ -165,7 +166,8 @@ def create_document(
     parser: FileParser,
     chunker: TextChunker,
     embedder: EmbeddingModel,
-    documents_repo_factory: DocumentsRepoFactory,
+    documents_repo: DocumentsRepo,
+    owner_scope: OwnerScope,
     uow: UnitOfWork,
 ) -> DocumentView:
     """Ingest an uploaded file as a new document of the caller's."""
@@ -175,8 +177,9 @@ def create_document(
         _TimedParser(parser, timer),
         _TimedChunker(chunker, timer),
         _TimedEmbedder(embedder, timer),
-        documents_repo_factory,
-        uow,
+        documents_repo=documents_repo,
+        owner_scope=owner_scope,
+        uow=uow,
     )
     started = time.monotonic()
     view = use_case.execute(
@@ -205,7 +208,8 @@ def replace_document(
     parser: FileParser,
     chunker: TextChunker,
     embedder: EmbeddingModel,
-    documents_repo_factory: DocumentsRepoFactory,
+    documents_repo: DocumentsRepo,
+    owner_scope: OwnerScope,
     uow: UnitOfWork,
 ) -> DocumentView:
     """Replace a document's content, and its name if one is given, keeping its id."""
@@ -215,8 +219,9 @@ def replace_document(
         _TimedParser(parser, timer),
         _TimedChunker(chunker, timer),
         _TimedEmbedder(embedder, timer),
-        documents_repo_factory,
-        uow,
+        documents_repo=documents_repo,
+        owner_scope=owner_scope,
+        uow=uow,
     )
     started = time.monotonic()
     view = use_case.execute(
@@ -246,9 +251,10 @@ def search_document(
     *,
     document_id: str,
     query: str,
-    documents_repo_factory: DocumentsRepoFactory,
-    vector_search_factory: VectorSearchFactory,
+    documents_repo: DocumentsRepo,
+    vector_search: VectorSearch,
     embedder: EmbeddingModel,
+    owner_scope: OwnerScope,
     uow: UnitOfWork,
     settings: Settings,
 ) -> SearchResult:
@@ -256,10 +262,11 @@ def search_document(
     # The three search knobs reach the use case from here and nowhere else: the
     # application layer must not import `Settings`.
     use_case = SearchDocumentUseCase(
-        documents_repo_factory,
-        embedder,
-        vector_search_factory,
-        uow,
+        documents_repo=documents_repo,
+        embedder=embedder,
+        vector_search=vector_search,
+        owner_scope=owner_scope,
+        uow=uow,
         top_k=settings.search_top_k,
         similarity_threshold=settings.similarity_threshold,
         max_query_length=settings.max_query_length,
@@ -284,11 +291,12 @@ def get_document(
     token: TokenContext,
     *,
     document_id: str,
-    documents_repo_factory: DocumentsRepoFactory,
+    documents_repo: DocumentsRepo,
+    owner_scope: OwnerScope,
     uow: UnitOfWork,
 ) -> DocumentView:
     """Read one of the caller's documents."""
-    use_case = GetDocumentUseCase(documents_repo_factory, uow)
+    use_case = GetDocumentUseCase(documents_repo=documents_repo, owner_scope=owner_scope, uow=uow)
     view = use_case.execute(GetDocumentCmd(document_id=document_id, owner=token.subject))
     _log_success(scope, token, "GET /documents/{id}", document_id=view.document_id)
     return view
@@ -299,10 +307,13 @@ def delete_document(
     token: TokenContext,
     *,
     document_id: str,
-    documents_repo_factory: DocumentsRepoFactory,
+    documents_repo: DocumentsRepo,
+    owner_scope: OwnerScope,
     uow: UnitOfWork,
 ) -> None:
     """Delete one of the caller's documents, with its chunks."""
-    use_case = DeleteDocumentUseCase(documents_repo_factory, uow)
+    use_case = DeleteDocumentUseCase(
+        documents_repo=documents_repo, owner_scope=owner_scope, uow=uow
+    )
     use_case.execute(DeleteDocumentCmd(document_id=document_id, owner=token.subject))
     _log_success(scope, token, "DELETE /documents/{id}", document_id=document_id)
