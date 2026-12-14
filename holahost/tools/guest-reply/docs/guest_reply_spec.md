@@ -69,8 +69,8 @@ stateDiagram-v2
 
 | Command | What it does | Output |
 |---|---|---|
-| `guest-reply ingest <file> [--name N]` | creates a document in `rag-documents` | `document_id` |
-| `guest-reply replace <document_id> <file> [--name N]` | one call of the replace operation in the documents service; the replacement is atomic on its side | the same `document_id` |
+| `guest-reply ingest <file> [--name N]` | creates a document in `rag-documents` and waits until the service has indexed it | `document_id` |
+| `guest-reply replace <document_id> <file> [--name N]` | one call of the replace operation in the documents service, then the same wait; the replacement is atomic on its side | the same `document_id` |
 | `guest-reply ask <document_id> "<msg>"` | search in `rag-documents` → generation in `llm-client` | the answer's text |
 | `guest-reply ask --file <file> "<msg>"` | one-shot: `ingest` → `ask` → `rm` | the answer's text |
 | `guest-reply rm <document_id>` | deletes the document; a missing one is an error, not a success | — |
@@ -79,8 +79,10 @@ There is one common flag: `--json`, for machine-readable output instead of text.
 environment selection — the two service addresses are always the local dev stack's. The exact
 signatures, exit codes and `--json` format are Stage 7.
 
-Every command except `ask` and the one-shot is **exactly one** service call. `ask` is two (search and
-generation), and the one-shot is four (plus `ingest` and `rm`).
+`rm` is **exactly one** service call. `ingest` and `replace` are one upload call followed by reads of
+the document's status: the documents service accepts an upload at once and indexes it afterwards, so
+the command reads the status until it is final (§3.4). `ask` is two calls (search and generation),
+and the one-shot is `ingest`, `ask` and `rm` in a row.
 
 #### 1.3.3 The end-to-end `ask` path, at component level
 
@@ -102,8 +104,11 @@ generation), and the one-shot is four (plus `ingest` and `rm`).
 | `429 RateLimitExceededError` with `Retry-After` of at most a minute | wait the stated time and repeat the call, a bounded number of times, then an error |
 | `429` with a longer `Retry-After`, or `429 BudgetExhaustedError` | an error at once, stating how long to wait (`details`) — a budget resets once a day, an hourly window is the operator's to wait |
 | `502 UpstreamLlmError` | a message that the provider is unavailable, non-zero exit; retrying is at the operator's discretion |
-| `503` (the service cannot validate tokens — on dev, the minter is down) | a "service unreachable" error, non-zero exit |
-| An error at the `ingest` step of the one-shot | the document is not created; the `ask` and `rm` steps are not performed |
+| `503` (the service cannot validate tokens — on dev, the minter is down — or cannot queue an upload) | a "service unreachable" error, non-zero exit |
+| The upload was accepted and the service then could not index it (the document's `failure`: no text, too large, unparsable, timed out) | the failure is printed like a service error — its `code` and `details`. After `ingest` the document is deleted, so a failed upload leaves nothing behind; after `replace` it is left alone — its previous content is still served |
+| The upload is still not indexed after the longest wait | an error naming the `document_id`, which is left as it is: the indexing may yet finish, and `ask` will say so if it has not. In the one-shot the document is temporary and is deleted like after any other failure |
+| `409 DocumentNotReadyError` on `ask` (nothing of the document was indexed yet) | the message "the document is not indexed yet" or, when its upload failed, "the document could not be indexed"; generation is not called |
+| An error at the `ingest` step of the one-shot | the `ask` step is not performed; the temporary document, if the service had accepted one, is deleted |
 | An error at the `ask` step of the one-shot | the document is deleted anyway — `rm` always runs |
 
 #### 1.3.5 Invariant: the CLI has no logic of its own
@@ -115,6 +120,7 @@ errors, or console input and output has to live in the services. The checkable l
 |---|---|
 | Parsing the file, chunking, embedding, vector search, the similarity threshold, top-K | `rag-documents` |
 | Atomicity of replacing a document, cascading deletion of chunks | `rag-documents` |
+| Indexing an upload after accepting it — its retries, its time limit, whether it succeeded; the tool only reads the outcome | `rag-documents` |
 | Checking ownership of a document and the right to the operation | `rag-documents` |
 | Choosing the specific model and provider, upstream retries and backoff, failover, the budget and its policy, usage accounting | `llm-client` |
 | JWT validation | the shared `holahost-auth` library, inside the services |
@@ -159,13 +165,21 @@ there is only the sequence of calls and the reaction to the answers (the invaria
 > As an Operator, I want to upload a local guidebook file with one command, so that I get a document id to work with.
 
 **AC:**
-- `guest-reply ingest <file>` performs **one** document-creation call and prints the `document_id`.
+- `guest-reply ingest <file>` performs **one** document-creation call, then reads the document until
+  the service has indexed it, and prints the `document_id`. A `document_id` that was printed is one
+  `ask` can be run against at once.
 - The file is read from disk as is; the CLI does not parse, split or transform its content.
 - `--name` sets the display name; without the flag the file's name is used.
 - A path that does not exist or cannot be read → an error message and a non-zero exit code, with no
   service call made.
-- A service error (format, size, empty document, chunk limit) is printed with its `code`, its
-  message and its `details` (the limit and the actual value); no `document_id` is printed.
+- A service error — one the upload call answers with (format, size) or one the indexing ends in
+  (empty document, text or chunk limit, an unparsable file) — is printed with its `code` and its
+  `details` (the limit and the actual value); no `document_id` is printed, and no document is left
+  in the service: one whose upload the service could not index is deleted by the command. If that
+  deletion fails, the indexing failure is still what is reported, with the deletion's error and the
+  `document_id` beside it, as in the one-shot (§7.3).
+- The status is read with a growing pause, never more often than the documents service allows, and
+  for no longer than `INDEXING_WAIT_MAX`; past it the command fails, naming the `document_id`.
 - With `--json`, stdout carries only the JSON object, and diagnostics go to stderr.
 
 ### US-C02: Replacing a guidebook
@@ -173,11 +187,12 @@ there is only the sequence of calls and the reaction to the answers (the invaria
 > As an Operator, I want to replace a document's content, so that consumers keep the same id after an update.
 
 **AC:**
-- `guest-reply replace <document_id> <file>` performs **one** replace call, and the same
-  `document_id` is printed.
+- `guest-reply replace <document_id> <file>` performs **one** replace call, waits for the new
+  content to be indexed as `ingest` does, and the same `document_id` is printed.
 - The CLI does not do `delete` + `create`: there is no two-call sequence in the command.
-- A failed replacement leaves the previous version in place (a property of the service) — the CLI
-  prints the error and does not try to force the change through.
+- A failed replacement — refused by the call, or by the indexing after it — leaves the previous
+  version in place and searchable (a property of the service); the CLI prints the error, deletes
+  nothing, and does not try to force the change through.
 - Replacing a document that belongs to someone else or does not exist → the message "document not
   found" and a non-zero exit code.
 
@@ -204,7 +219,9 @@ there is only the sequence of calls and the reaction to the answers (the invaria
 **AC:**
 - `guest-reply ask --file <file> "<msg>"` performs `ingest` → search → generation → `rm`.
 - `rm` runs even when the generation step fails: no temporary document is left in the service.
-- An error at the `ingest` step stops execution: search, generation and `rm` are not called.
+- An error at the `ingest` step stops execution: search and generation are not called. Once the
+  service has accepted the upload there is a temporary document, and it is deleted whatever happens
+  next — a failed indexing and a wait that ran out included.
 - The temporary document's `document_id` is not printed in normal mode, and is present with `--json`.
 - `--file` and the positional `document_id` are mutually exclusive; giving both → a usage error.
 
@@ -280,7 +297,8 @@ there is only the sequence of calls and the reaction to the answers (the invaria
 **AC:**
 - The CLI generates an `X-Request-ID` and sets it on every outgoing call; on dev it is the only thing
   that does — there is no nginx in the path.
-- All the calls of one command — four in the one-shot — carry **the same** identifier.
+- All the calls of one command — every one of the one-shot's, its reads of the upload's status
+  included — carry **the same** identifier.
 - With `--json` the identifier is present in the output, so that the corresponding entries can be
   found in the services' logs.
 - The identifier is not reused between runs of a command.
@@ -365,8 +383,10 @@ scenario's own: an empty search leaves nothing to generate from.
 | Parameter | Value | Rationale |
 |---|---|---|
 | Connect timeout | 5 s | the services are local; longer means the stack is not up |
-| Read timeout for search and metadata | 10 s | with headroom over the documents service's search budget |
-| Read timeout for ingest and generation | 35 s | slightly more than the services' synchronous ceiling, so that their own error reaches the operator instead of a client-side cut-off |
+| Read timeout for search, metadata and an upload | 10 s | with headroom over the documents service's budgets for a search and for accepting an upload; the upload call no longer waits for the indexing |
+| Read timeout for generation | 35 s | slightly more than the services' synchronous ceiling, so that the service's own error reaches the operator instead of a client-side cut-off |
+| Pause between reads of an upload's status | 1 s, doubling, at most 10 s | the interval the documents service asks of a caller, per document; each read counts against its limit on reads of a document |
+| `INDEXING_WAIT_MAX` | 15 min | longer than the documents service lets one indexing run take, with room for a queue ahead of it; past it the operator is told the `document_id` rather than left at a silent prompt |
 | `RETRY_ON_429_MAX` | 3 | after three `Retry-After` waits there is no point continuing — the limit is set too low for the scenario |
 | Longest `Retry-After` waited | 60 s | the services count in hourly windows; a longer wait can mean most of an hour, and the operator at the terminal is better told how long than left at a silent prompt |
 | Repeat after `401` | 0 while the token is ready-made; exactly 1 once `client_credentials` exists | re-reading a ready-made token sends the same one; with `auth`, a second `401` means a problem with the credentials, not a stale token |
@@ -404,7 +424,11 @@ sequenceDiagram
     OP->>CLI: ask --file <guidebook> "<guest message>"
     CLI->>CLI: obtain a token, generate an X-Request-ID
     CLI->>RAG: create the document (the file)
-    RAG-->>CLI: 201 document_id
+    RAG-->>CLI: 202 document_id, status pending
+    loop until the status is final
+        CLI->>RAG: read the document
+        RAG-->>CLI: 200 status
+    end
     CLI->>RAG: search (document_id, the guest's message)
     RAG-->>CLI: 200 fragments
     CLI->>CLI: substitute the fragments and the message into the prompt assets
@@ -429,15 +453,19 @@ tool's own in these flows: they are sequences of calls (§1.3.5).
 - **Input:** `file_path: Path`, `name: str | None`
 - **Output:** `document_id: str`
 - **Flow:** reads the file from disk, obtains a token, creates the document in the documents service
-  with a single call, and prints the identifier.
+  with a single call, reads the document until the service reports it indexed, and prints the
+  identifier. If the service reports that it could not index the upload, the flow deletes the
+  document and fails with the service's reason.
 
 ### UC-C2. Replace a guidebook
 
 - **Actor:** Operator
 - **Input:** `document_id: str`, `file_path: Path`, `name: str | None`
 - **Output:** `document_id: str` (the same one)
-- **Flow:** reads the file and replaces the document's content with a single call. It does not do a
-  delete-then-create pair — atomicity is the service's to provide.
+- **Flow:** reads the file, replaces the document's content with a single call, and waits for the
+  new content to be indexed as UC-C1 does. It does not do a delete-then-create pair — atomicity is
+  the service's to provide — and on a failure it deletes nothing: the previous content is still
+  there.
 
 ### UC-C3. Answer a guest message
 
@@ -540,7 +568,10 @@ With `--json`, `stdout` carries exactly one object and nothing else:
 In the one-shot, the temporary document's `document_id` is visible only in machine-readable mode.
 A `code` is the service's own (its error's class name); the tool's own errors follow the same
 convention: `ConfigurationError`, `FileUnreadableError`, `TokenRejectedError`,
-`ServiceUnreachableError`, `UnexpectedResponseError`.
+`ServiceUnreachableError`, `UnexpectedResponseError`, `IndexingNotFinishedError` (its `details`
+carry the `document_id`). An upload the documents service could not index is reported under the
+service's own `code` and `details`, taken from the document's `failure` — it is the service's
+refusal, and the tool does not rename it.
 
 ### 7.4 Exit codes
 
@@ -554,10 +585,10 @@ convention: `ConfigurationError`, `FileUnreadableError`, `TokenRejectedError`,
 | `5` | there is no relevant context — the search came back empty and generation was never called |
 | `6` | refused by a limit: a rate limit still refused after `RETRY_ON_429_MAX` waits or with too long a `Retry-After`, or a spent budget |
 | `7` | the LLM provider is unavailable (`502 UpstreamLlmError`) |
-| `8` | a service was unreachable over the network, did not answer within the timeout, or could not validate tokens (`503`) |
-| `9` | a service answered outside its contract: `500`, an unknown status, a body that is not the envelope (a `404` without one means the URL points at the wrong service) |
+| `8` | a service was unreachable over the network, did not answer within the timeout, or answered `503` (it could not validate tokens, or could not queue an upload); or an upload was still not indexed after `INDEXING_WAIT_MAX` |
+| `9` | a service answered outside its contract: `500`, an unknown status, a body that is not the envelope (a `404` without one means the URL points at the wrong service). An upload that failed for a reason that is the service's — `InternalError` or `IndexingAttemptsExhaustedError` in the document's `failure` — is the same fault, arriving later |
 | `10` | the token was refused (`401`) |
-| `11` | a service refused the request itself (`400`, `409`, `413`, `415`, `422`): the file, the message, the model alias |
+| `11` | a service refused the request itself (`400`, `409`, `413`, `415`, `422`): the file, the message, the model alias. An upload the documents service accepted and then refused because of the file itself — every other `failure` — is the same refusal, arriving later |
 
 Code `5` is deliberately distinct from `0`: "there is no answer, because there is nothing in the
 document to find" is not a success, and a script calling the tool has to be able to tell the
@@ -591,8 +622,9 @@ class ServiceCaller:
     def send(self, method: str, path: str, *, read_timeout: float) -> None: ...
 
 # clients/documents.py — DocumentsClient(caller)
-def create(content: bytes, *, filename: str, name: str) -> CreatedDocument: ...   # (document_id, chunk_count)
-def replace(document_id: str, content: bytes, *, filename: str, name: str | None) -> CreatedDocument: ...
+def create(content: bytes, *, filename: str, name: str) -> Document: ...          # accepted, not yet indexed
+def replace(document_id: str, content: bytes, *, filename: str, name: str | None) -> Document: ...
+def get(document_id: str) -> Document: ...                                        # (document_id, chunk_count, status, failure)
 def search(document_id: str, query: str) -> list[Chunk]: ...                      # (chunk_id, text, page, score)
 def delete(document_id: str) -> None: ...
 
@@ -605,8 +637,9 @@ def render(chunks: list[Chunk], guest_message: str) -> tuple[str, list[Message]]
 # reads the system.txt, context.tmpl and fragment.tmpl assets and substitutes the values
 
 # flows.py — `services` carries both clients and the model alias
-def ingest(services, path: Path, name: str | None) -> CreatedDocument: ...
-def replace(services, document_id: str, path: Path, name: str | None) -> CreatedDocument: ...
+def ingest(services, path: Path, name: str | None) -> Document: ...             # uploaded and indexed
+def replace(services, document_id: str, path: Path, name: str | None) -> Document: ...
+def wait_until_indexed(services, document_id: str) -> Document: ...             # reads until the status is final
 def ask(services, document_id: str, guest_message: str) -> Answer | None: ...   # None = no relevant context
 def ask_from_file(services, path: Path, guest_message: str) -> OneShot: ...     # (document_id, answer, cleanup_failure)
 def remove(services, document_id: str) -> None: ...
@@ -633,15 +666,26 @@ types (`errors.py`) — the services' codes are read there and nowhere else. Wai
 
 | # | Call | What happens |
 |---|---|---|
-| 2.1 | `flows.ingest(path, name=None)` | on error, exit; steps 2.2–2.3 are not performed |
-| 2.2 | `flows.ask(document_id, guest_message)` | the result is remembered, and so is an exception |
-| 2.3 | `flows.remove(document_id)` in a `finally` block | runs even when step 2.2 failed |
+| 2.1 | `documents.create(...)` | on error, exit: the service accepted nothing, and there is nothing to remove |
+| 2.2 | `flows.wait_until_indexed(document_id)`, then `flows.ask(document_id, guest_message)` | from here on there is a temporary document. The result is remembered, and so is an exception — a failed indexing and a wait that ran out among them |
+| 2.3 | `flows.remove(document_id)` in a `finally` block | runs whatever step 2.2 came to |
 | 2.4 | printing the result, or re-raising the original error | a deletion error does not replace the generation error; it is appended to `stderr` (and `cleanup_error` with `--json`). A deletion error after a successful answer: the answer is printed, the deletion error reported the same way, and the exit code is the deletion's. A `404` on the deletion is not an error: the document is gone, which is all the deletion was for |
 
 ### 8.3 UC-C1, UC-C2, UC-C5
 
-One client call each — `create`, `replace`, `delete` — plus the common outline of steps 1.1–1.2 and
-the printing.
+UC-C5 is one client call, `delete`, plus the common outline of steps 1.1–1.2 and the printing.
+UC-C1 and UC-C2 are an upload and a wait:
+
+| # | Call | What happens |
+|---|---|---|
+| 3.1 | `documents.create(...)` or `documents.replace(...)` | the service answers at once with the document, its status `pending`; a refusal of the call itself (`413`, `415`, `422`, `404`) ends the command here, and `503` is code `8` |
+| 3.2 | `flows.wait_until_indexed(document_id)` | `documents.get(document_id)` with the pause of §3.4 between reads, until the status is `indexed` or `failed`, or `INDEXING_WAIT_MAX` has passed → `IndexingNotFinishedError`, code `8`, the document left as it is |
+| 3.3 | status `failed` after `ingest`: `documents.delete(document_id)`, then the failure as an error | code `11` when the failure is the file's, `9` when it is the service's (§7.4); the document is gone. After `replace` nothing is deleted — the previous content is still served |
+| 3.4 | status `indexed`: printing the `document_id` | `chunk_count` is the one the last read returned |
+
+The wait is not a retry of the upload: the file is sent once, and what repeats is a read. The pause
+between reads is a constant of the tool and not derived from a response, since the service states
+the interval in its contract rather than in a header.
 
 ### 8.4 Metrics
 
@@ -674,7 +718,8 @@ scenarios, then the command layer.
   short `Retry-After`
 - `C-04` The prompt assets — the `system` prompt and the context template as files, plus rendering
   them by substitution
-- `C-05` The command scenarios — `ingest`, `replace`, `ask`, the one-shot with deletion in `finally`,
+- `C-05` The command scenarios — `ingest` and `replace` with the wait for the indexing and the
+  removal of a document whose first upload failed, `ask`, the one-shot with deletion in `finally`,
   and `rm`
 - `C-06` The command layer — commands and flags, human-readable and `--json` output, exit codes per
   class of error
@@ -772,7 +817,9 @@ Context: the tool sees `5xx` and timeouts from the services, while the generatio
 retries the vendor internally.
 Decision: the CLI does not repeat `5xx` or timeouts; the only things repeated are waiting out a
 short `Retry-After` on `429 RateLimitExceededError` and, once `auth` exists, a single token
-re-request on `401`.
+re-request on `401`. Reading an upload's status until it is final is not a retry and is not
+covered by this decision: nothing failed, the file is not sent again, and the documents service
+does the retrying of the indexing itself.
 Rejected: retries with backoff of the tool's own (they multiply the load on top of the service's
 retries and stretch out the time before the operator, who is at the terminal, hears about it and
 repeats the command themselves).
