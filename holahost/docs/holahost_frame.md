@@ -22,6 +22,8 @@ internal services and others.
 System architecture:
   - backend microservices on docker compose plus a shared docker network on EC2
   - Communication between microservices is synchronous HTTP; there is no event integration.
+  - Work that does not fit into a request runs in a worker **inside the service that owns it**, off
+    a queue private to that service. See "Brief: work outside the request".
   - **Authorization Service** (`auth`) — the JWT issuer: user login by Authorization Code + PKCE +
     refresh, s2s by client_credentials (as-itself) and token exchange (on-behalf-of-user). The API
     Gateway does not do authentication; every service validates the JWT offline. AuthZ: basic (`aud`,
@@ -50,41 +52,8 @@ an entry and adds only what is its own: why it needs this, and what changes in i
 format of an entry is: why and under what conditions → decision → what changes → trigger. While an
 entry is here, the extension does not exist in code — no flags, no stubs.
 
-## S-1. Asynchronous execution inside a service
-
-**Why.** Synchronous HTTP is bounded by the API Gateway's integration ceiling (30 s). Anything that
-does not fit inside it — heavy processing, batch operations, reindexing — has to run outside the
-request. On top of that, a synchronous path loses its result when the connection drops and cannot
-retry by itself.
-
-**Decision.** A queue and a worker **inside the service**, not at platform level: inter-service
-communication stays synchronous HTTP, and no separate deferred-work service is introduced.
-- **Minimal variant:** a task table in the service's own Postgres, selected with `SELECT … FOR UPDATE
-  SKIP LOCKED`; the worker is a second container of the same image with a different start command.
-  The task is enqueued in the same transaction as the state change, so atomicity is free.
-- **Variant with a broker:** RabbitMQ as a container in **that service's own** compose project
-  (private, not exposed on `backbone`). Direct exchange → a durable quorum queue per task type;
-  retries are TTL buckets with dead-lettering back into the working queue; exhausted attempts → DLQ.
-  A message carries only an identifier and an attempt number, while the payload stays in the
-  database. `message_id` is for deduplication, `correlation_id` is the initiator's `X-Request-ID`, so
-  that end-to-end tracing does not break at the queue boundary. Enqueuing goes through an outbox
-  table in one transaction with the state change: without it, a crash between the commit and the
-  publish leaves the task lost forever.
-
-The guarantee in both variants is at-least-once, so the handler must be idempotent. The source of
-truth is the state in the database; the queue is only the signal that it is time. A background task
-inside the API process is rejected: it is lost on restart, it competes for CPU with online requests,
-and it has no retries.
-
-**What changes.** The contract becomes two-phase (enqueue → identifier → read the result or the
-status). The main consequence is usually not the queue but the data: **the service starts storing a
-payload** — the task's input and its result have to sit somewhere until they are collected, which
-brings TTLs, ownership of the result, and the question of encryption at rest.
-
-**Trigger.** The first scenario that consistently fails to fit the synchronous budget. Moving from a
-table to a broker is justified once there is more than one worker and the database starts being the
-bottleneck, or once priorities and routine DLQ triage are needed. If a **second** service needs a
-broker, a private broker is a dead end — that is already S-7.
+S-1, asynchronous execution inside a service, is no longer an extension: `rag-documents` needed it,
+and it is now "Brief: work outside the request". Its number is not reused.
 
 ## S-2. Persistent rate-limit counters
 
@@ -113,8 +82,9 @@ multiplied by the number of processes. The JWKS cache is duplicated — harmless
 re-fetches on key rotation.
 
 **Decision.** First several workers in one container, then several replicas behind nginx. Splitting
-roles — separate processes for heavy work and for online requests — removes the contention for CPU
-and fits naturally with S-1.
+roles — separate processes for heavy work and for online requests — removes the contention for CPU;
+a service that already runs a worker ("Brief: work outside the request") has that split, and scales
+the worker on its own.
 
 **What changes.** Nothing for a caller; in the service's specification the "designed for a single
 instance" restriction is lifted and S-2 is introduced.
@@ -715,6 +685,106 @@ bare-`Exception` handler, which re-raises after writing the response, and uvicor
 outside the JSON log and its scrubbing. Registering the handler for `ValueError` itself would catch
 far more than the domain — Pydantic's `ValidationError` is a `ValueError` too.
 
+### Brief: work outside the request
+
+A request is bounded by the API Gateway's integration ceiling (30 s). Work that does not fit inside
+it — heavy processing, batch operations, reprocessing what is already stored — runs outside the
+request, in a worker **inside the service that owns it**. Inter-service communication stays
+synchronous HTTP, and no platform-level deferred-work service is introduced. A background task
+inside the API process is not a variant of this: it is lost on a restart, it competes with online
+requests for the same threads, and it has no retries.
+
+**The components**, both in the service's own compose project and reachable only from it — on the
+project's network, not on `backbone`, with no port published:
+
+- **RabbitMQ**, the official image at a pinned version: one durable quorum queue per kind of task, a
+  named volume, and a fixed hostname — it keeps its data under its node's name. Tasks are neither
+  delayed nor retried through the broker (the rules below), so nothing beyond that queue is needed.
+- **A Celery worker**: a second container of the service's image with another command. It is the
+  same code at the same version as the application by construction, deployed by the same rollout.
+  Its entry point exists once per web stack, behind one Celery target that names neither — as the
+  application's does behind `scripts/asgi.py` ("Two web stacks behind one contract").
+
+**The rules.** Each closes a failure that is silent without it.
+
+- **The contract becomes two-phase.** The request accepts the work and answers `202` with the
+  resource's identifier and a status; the caller reads the resource until the status is final.
+  There is no task on the wire: what a caller follows is the resource, and what the work came to is
+  that resource's state, with the reason for a failure in the same identity-and-`details` shape as
+  an error in the platform's envelope (`holahost-http`, "Reusable shared entities").
+- **The database holds the outcome; the queue holds the tasks not yet done.** A message carries
+  identifiers only — which resource, which version of it, whose — and never the payload: a broker
+  is built for small messages, copies one on every redelivery, and is not under the service's
+  row-level security.
+- **A task is published inside the transaction that records the work, before the commit, and the
+  publish waits for the broker's confirmation.** A publish that fails rolls the transaction back and
+  the request answers `503`. A commit that fails afterwards leaves a task for work that does not
+  exist, which the worker drops. The opposite order leaves work recorded with no task — the state
+  nothing notices. There is no outbox table: it closes the same gap with a table, a relay and a
+  schedule, and that table would have to be read across owners. The order has one consequence to
+  design for: the worker can hold a task before the transaction that queued it has committed. It
+  must then **wait for that transaction, not guess at it** — the resource's lock covers a resource
+  that is still being created, and the worker's first read takes it. A pause and a second look would
+  drop the task of work that commits a moment later.
+- **Delivery is at-least-once, so the handler is idempotent — by a version, under a lock.** The
+  worker acknowledges a task after the run, and a run that died is delivered again. Every write of
+  the worker first re-reads the resource under its row lock and checks that the work it did is
+  still the work wanted: a repeated, late or superseded run then writes nothing.
+- **The number of attempts is counted in the database, before the work starts**, and that count is
+  the only budget. Celery counts the retries it issues itself; a process killed under a task issued
+  none, and would be handed the same task without end. Past the cap the resource is marked failed.
+  The broker's own limit on redeliveries — twenty by default on a quorum queue, after which the task
+  is dropped — is switched off: it would give up on work with nobody recording why. A dead-letter
+  queue is not used either: it would hold, where nobody looks, what the resource's state already
+  says.
+- **A task is never handed back to the broker to be retried.** An unreachable database is waited
+  out inside the run, with a growing pause and no count limit, the task held unacknowledged: while
+  the database is away there is nowhere to record a failure, and when it is back the run goes on.
+  Celery's retry is not the tool for this — it publishes the task anew and lets go of the old one,
+  and a publish that fails loses the task; on a quorum queue its delay also needs delay queues of
+  its own. Waiting blocks the worker, which is acceptable only because every other task needs the
+  database too; a service whose tasks wait for something else has to revisit this rule.
+- **A run keeps its own time.** It checks its time limit between its steps and records a time-out
+  as the failure it is. Celery's soft limit is not used: it raises an exception from outside, at an
+  arbitrary point, which the code it lands in may catch and report as something else. The pool's
+  hard limit stays as the backstop for a call that never returns: the process is killed, the task
+  is delivered again, and the attempt was already counted.
+- **Owner isolation does not change.** A task carries the owner, the worker scopes each transaction
+  to it exactly as a request does, and every table stays under row-level security.
+- **Tracing crosses the queue as a message header.** The request's `X-Request-ID` travels with the
+  task and is written into the task's completion event. Not as the AMQP `correlation_id`: Celery
+  uses that for its own task identifier.
+- **Celery does not write the log.** Its own loggers are quietened and do not take over the root
+  logger: they print tracebacks and messages in a format of their own, past the field allowlist. No
+  exception leaves a task; the task writes the completion event ("The operation-completion event
+  contract").
+- **The worker's parent process holds configuration only.** Whatever must not be shared across a
+  fork, or is heavy — the database handle, the row-level-security guard, a model — is built in the
+  pool's child when it starts. A child that cannot build them exits, and no task is run by a child
+  that has not: the work waits instead of failing. Neither is what Celery does unasked — it logs a
+  failure in a start-up hook and carries on, and it kills a child that takes more than a few
+  seconds to start — so both are configured, and tested against a real broker.
+- **The queue outlives a rollout.** A task queued by one release is run by the next, so a task's
+  name and its values change the way a schema does: compatibly, a breaking change split across two
+  releases.
+- **The broker has no secret** — fixed, non-secret credentials — for as long as both of these hold:
+  it is reachable only from the service's own containers, and its messages carry identifiers only.
+
+**What it costs.** The service starts storing a payload — the work's input has to sit somewhere
+until the worker takes it — with everything that brings: its lifetime, its isolation, its size on
+disk. Accepting work now depends on the broker: an outage is a `503`. A rollout recreates the worker
+too, so a run in progress is cut and delivered again. And the smoke check, which asks the
+application, says nothing about the worker: a service with a worker carries an alarm of its own on
+work that was accepted and never finished, because nothing else notices a worker that is down.
+
+**The wiring is the service's own code for now**, not a platform library: one service has a
+worker, and what a second one would share with it is not yet known. The rule of "Reusable shared
+entities" applies when the second arrives.
+
+**Where a private broker stops being right.** When one service needs to react to what happens in
+another. A broker private to a service cannot carry that, and reaching into another service's
+broker would be an integration nobody declared — that is S-7.
+
 ### Brief: a microservice's infrastructure and CI/CD
 
 Every service (Authorization / Resource / Orchestration) is a **self-contained deploy unit**. It has
@@ -923,7 +993,10 @@ one: a window of unavailability measured in seconds is accepted, and blue-green 
 deployments make no sense on a single instance. The order is mandatory: migrations are applied
 **before** the new container comes up, which is why they have to be backwards-compatible — a breaking
 change is split across two releases. A rollback is a rollout of the previous digest; if a migration
-is irreversible, the data is rolled back by restoring the database, not by `downgrade`.
+is irreversible, the data is rolled back by restoring the database, not by `downgrade`. A service
+with a worker has it recreated by the same command: a task that was running is cut and delivered
+again ("Brief: work outside the request"), and the smoke check that follows does not look at the
+worker.
 
 **Repository.** The default branch is `develop`. Branch protection on `main` and `develop`: a PR is
 mandatory, the required contexts are the CI jobs of the affected components, and direct pushes are
@@ -1008,7 +1081,8 @@ op_completed { request_id, client_id, sub, route, outcome, duration_ms, error_re
 
 - **One event per request**, successful or not, including refusals before routing: those are written
   by `holahost_http.log_rejection`, because middleware answers without entering the handler and such
-  a request would otherwise never reach the log at all.
+  a request would otherwise never reach the log at all. And one per run of a background task — see
+  the last point.
 - **A refusal's identity is `outcome`**; there is no separate code field. Every filter matches on it.
 - **The level is part of the contract:** `ERROR` on 5xx, `WARNING` on any refusal caused by the
   caller, `INFO` on success and on `startup_completed`. Filters do not read the level — it is for a
@@ -1025,6 +1099,14 @@ op_completed { request_id, client_id, sub, route, outcome, duration_ms, error_re
   route attached before the failure (`add_log_fields`). The success line is the route's own.
 - What a route shares with the edge travels in the **ASGI scope** — the one description of a request
   both frameworks have — so the functions that write this event take the scope, under either stack.
+- **A run of a background task writes the same event**, one per run ("Brief: work outside the
+  request"). Its `route` is `TASK <task name>`, which no request's route can be; its `request_id` is
+  that of the request that queued the task, and its `sub` the owner the task acts for. It has no
+  `client_id` — the caller is the accepting request's to name, and one `request_id` finds both
+  lines. Its `outcome` is `success`, an identity, or a value the service declares for a run that
+  had nothing to do. A task has no ASGI scope, so its line is written with the logger directly; and
+  a run that is killed writes none, which is why a service with a worker cannot derive "the worker
+  is down" from a line and alarms on their absence instead.
 
 Why one name for all: the CloudWatch filters for 5xx, for authorization refusals and for limit
 refusals are derived from it and from the core fields, they live in the `service-observability`
@@ -1100,6 +1182,7 @@ side**: two folders of one parent, with the same files inside:
 | The migrations | `migrations/` in it | `migrations/` in it |
 | The migration tool's command line | `scripts/alembic_manage.py` | `scripts/django_manage.py` |
 | The entry point | `scripts/bootstrap_fastapi.py` | `scripts/bootstrap_django.py` |
+| The worker's entry point, in a service that has a worker | `scripts/worker_fastapi.py` | `scripts/worker_django.py` |
 | The tests of each of the above | `tests/**/db/sqlalchemy/`, `tests/unit/interface/fastapi/` | `tests/**/db/django/`, `tests/unit/interface/django/` |
 | The dependencies | the Poetry group `fastapi` | the Poetry group `django` |
 | The platform's bindings | `holahost-fastapi`, `holahost-sqlalchemy` | `holahost-django` |
@@ -1129,8 +1212,9 @@ carries one stack, and an import of the other would fail only there.
 other — and bakes the value into the image's environment. Two scripts read it, and they are the only
 things that do: `scripts/asgi.py`, the one ASGI target the container serves, imports the matching
 entry point; `scripts/migrate.py`, the one migration command the pipeline and the Makefile run, runs
-the matching tool. Nothing else — the container's command, the compose file, the deploy pipeline,
-the runbook — names a stack.
+the matching tool. A service with a worker has a third of the same kind: `scripts/celery_app.py`,
+the one Celery target the worker's container runs, imports the matching worker entry point. Nothing
+else — a container's command, the compose file, the deploy pipeline, the runbook — names a stack.
 
 The stack an environment runs is the **value of that argument in the service's Dockerfile**: the
 service's own decision, and a one-line, committed change. It is a commit rather than a pipeline
@@ -1174,7 +1258,8 @@ mandatory for it:
   compares the answers whole — refusals above all, since request validation is where the two
   frameworks differ most by default;
 - what one stack wrote the other reads;
-- the image's own command (`uvicorn scripts.asgi:app`) is started as a process for each stack.
+- the image's own command (`uvicorn scripts.asgi:app`) is started as a process for each stack — and,
+  in a service with a worker, so is the worker's.
 
 The end-to-end tests are written on `holahost_http.testing.AsgiClient`, a client of neither
 framework: what it drives is an ASGI application, which both stacks are.

@@ -54,43 +54,54 @@ the frontend. The map is the `Document` resource's lifecycle.
 ```mermaid
 stateDiagram-v2
     [*] --> absent
-    absent --> creating: create (a file + a name)
-    creating --> indexed: parse -> chunk -> embed -> persist in one transaction
-    creating --> absent: a pipeline error (the document is not created)
+    absent --> pending: create (a file + a name) — stored and queued
 
-    indexed --> replacing: replace (a new file, the same document_id)
-    replacing --> indexed: deleting the previous chunks and writing the new ones in one transaction
-    replacing --> indexed: a pipeline error (rollback — the previous version is intact)
+    pending --> indexed: the worker — parse -> chunk -> embed -> persist
+    pending --> failed: the worker — the file is refused, or indexing gave up
+    pending --> pending: replace (the newer upload supersedes the queued one)
 
-    indexed --> indexed: search (the top-K chunks)
-    indexed --> indexed: get (the document's metadata)
-    indexed --> absent: delete (cascading the chunks)
+    indexed --> pending: replace (a new file, the same document_id)
+    failed --> pending: replace
+
+    indexed --> indexed: search / get
+    pending --> pending: get
+    failed --> failed: get
+
+    pending --> absent: delete
+    indexed --> absent: delete (cascading the chunks and the stored files)
+    failed --> absent: delete
 
     absent --> [*]
 ```
 
-Ingest is **synchronous**: the `indexed` state is reached within the same HTTP request, and no
-intermediate `pending` exists on the outside (draft ADR A-1). Replacement is **a separate atomic
-operation of the service** (draft ADR A-6): the `document_id` is preserved while the content and the
-chunks are replaced whole; there are no observable intermediate states — a caller sees either the
-previous version or the new one.
+Ingest is **asynchronous** (ADR A-17): the request stores the upload and queues its indexing, and a
+worker indexes it afterwards. The state above is the document's `status`, and it describes the
+**last upload**. What a search serves is a separate fact: the last upload that reached `indexed`. It
+stays served while a newer upload is `pending` and after a newer one `failed`.
+
+Replacement is **a separate atomic operation of the service** (ADR A-6): the `document_id` is
+preserved while the content and the chunks are replaced whole. A caller sees either the previous
+content or the new one, never a mixture.
 
 #### 1.3.2 Transitions and events
 
 | State | Event | Next state | What the caller sees |
 |---|---|---|---|
-| `absent` | create: a valid file | `indexed` | 201 + `document_id` |
+| `absent` | create: a valid upload | `pending` | 202 + `document_id` |
 | `absent` | create: the MIME type is outside the whitelist | `absent` | 415 `UnsupportedMediaTypeError` |
 | `absent` | create: the size exceeds the limit | `absent` | 413 `UploadTooLargeError` |
-| `absent` | create: no text after parsing | `absent` | 422 `EmptyDocumentError` |
-| `absent` | create: more chunks than the limit | `absent` | 422 `TooManyChunksError` |
-| `indexed` | replace: a valid file | `indexed` (the new content) | 200 + the same `document_id` |
-| `indexed` | replace: any validation or pipeline error | `indexed` (the previous content) | the same code `create` would give for that error |
-| `indexed` | search: there are chunks above the threshold | `indexed` | 200 + the top-K |
-| `indexed` | search: there are no chunks above the threshold | `indexed` | 200 + an empty list |
-| `indexed` | get | `indexed` | 200 + the metadata |
-| `indexed` | delete | `absent` | 204 (idempotent) |
-| `indexed` | any operation with another `sub` | unchanged | 404 (the existence of someone else's document is not disclosed) |
+| any | create or replace: the task queue is unreachable | unchanged | 503 `IndexingUnavailableError`; nothing is stored |
+| `pending` | the worker indexed the upload | `indexed` | `get`: `status: "indexed"`; search serves the new content |
+| `pending` | the worker: the file cannot be parsed, has no text, has too much text or too many chunks | `failed` | `get`: `status: "failed"` and the refusal in `failure` |
+| `pending` | the worker: indexing ran out of time or of attempts | `failed` | the same |
+| `pending`, `indexed`, `failed` | replace: a valid upload | `pending` | 202 + the same `document_id`; search keeps serving the last indexed content |
+| any | replace: a refusal the request itself finds (type, size, name) | unchanged | the same code `create` would give for that error |
+| any, something was indexed | search: there are chunks above the threshold | unchanged | 200 + the top-K |
+| any, something was indexed | search: there are no chunks above the threshold | unchanged | 200 + an empty list |
+| `pending` or `failed`, nothing was ever indexed | search | unchanged | 409 `DocumentNotReadyError` |
+| any | get | unchanged | 200 + the metadata, `status` and `failure` among it |
+| any | delete | `absent` | 204 (idempotent); a queued indexing of that document becomes a no-op |
+| any | any operation with another `sub` | unchanged | 404 (the existence of someone else's document is not disclosed) |
 | `absent` | search/get/delete by an unknown id | `absent` | 404 `NotFoundError` |
 | any | no JWT, an invalid one, or the wrong `aud` | unchanged | 401 |
 | any | the token is valid, the rights are not there | unchanged | 403 |
@@ -143,37 +154,44 @@ The acceptance criteria reference parameters by symbolic name; the values are fi
 | `SEARCH_TOP_K` | how many chunks a search returns |
 | `SIMILARITY_THRESHOLD` | the minimum similarity below which a chunk is not returned |
 | `MAX_QUERY_LENGTH` | the maximum length of a search query |
-| `INGESTION_P95_BUDGET` | the target p95 of the time from request to `indexed` |
+| `ACCEPT_P95_BUDGET` | the target p95 of the time an upload request takes |
+| `INDEXING_P95_BUDGET` | the target p95 of the time one indexing run takes |
+| `INDEXING_TIME_LIMIT` | how long one indexing run may take before the upload is given up on |
+| `MAX_INDEXING_ATTEMPTS` | how many times the indexing of one upload may start |
+| `STATUS_POLL_INTERVAL` | how often a caller may read the status of a pending upload |
 | `SEARCH_P95_BUDGET` | the target p95 of search time |
-| `RATE_LIMIT_DEFAULT` | the per-service limit per `client_id`+`sub` pair |
+| `RATE_LIMIT_DEFAULT`, `RATE_LIMIT_INGEST`, `RATE_LIMIT_STATUS` | the per-service limits per `client_id`+`sub` pair: for search and deletion, for uploads, for reading a document |
 | `JWT_CLOCK_SKEW` | the clock-skew allowance when checking `exp`/`iat` |
 | `code` | an error's identity — the exception class's name; the contract and the body are Stage 7 |
 
 ### US-R01: Creating a document
 
-> As an Owner, I want to upload a file and get it indexed in one call, so that it becomes searchable immediately.
+> As an Owner, I want to upload a file in one call and have it indexed afterwards, so that a large document does not have to fit into one request.
 
 **AC:**
-- The request takes a file and a display name; on success, `201` and a `document_id`.
+- The request takes a file and a display name; on success, `202`, a `document_id` and
+  `status: "pending"`.
 - The created document's owner is recorded as the `sub` from the token; the owner cannot be passed in
   the request — there is no such field in the contract.
-- A file whose MIME type is outside `ALLOWED_MIME_TYPES` → `415 UnsupportedMediaTypeError`, with the
-  supported formats listed in the message.
-- A file larger than `MAX_UPLOAD_SIZE` → `413 UploadTooLargeError`, with the actual limit in `details`.
-- An empty name, or one longer than `MAX_DOCUMENT_NAME_LENGTH` → `422 InvalidPayloadError` naming the
-  field.
-- Fewer than `MIN_EXTRACTED_TEXT_CHARS` extracted → `422 EmptyDocumentError`.
-- Text longer than `MAX_PARSED_TEXT_LENGTH` after parsing → `422 ParsedTextTooLargeError` stating the
-  limit.
-- More than `MAX_CHUNKS_PER_DOCUMENT` chunks produced → `422 TooManyChunksError`, with the limit and
-  the actual number in `details`.
-- On any pipeline error, neither the document nor the chunks stay in the database: a later `get` by a
-  `document_id` from an unsuccessful response is impossible (no id was issued), and the owner's
-  document count is unchanged.
-- A successful response is returned only after every chunk has been written: an immediate search by
-  the returned `document_id` finds the content (there is no intermediate state on the outside).
-- The time from request to response is within `INGESTION_P95_BUDGET` (p95) for a file at the upper
-  bound of `MAX_UPLOAD_SIZE`.
+- The request itself checks only what is cheap, and a refusal there stores nothing:
+  - a file whose MIME type is outside `ALLOWED_MIME_TYPES` → `415 UnsupportedMediaTypeError`, with
+    the supported formats listed in the message;
+  - a file larger than `MAX_UPLOAD_SIZE` → `413 UploadTooLargeError`, with the actual limit in
+    `details`;
+  - an empty name, or one longer than `MAX_DOCUMENT_NAME_LENGTH` → `422 InvalidPayloadError` naming
+    the field.
+- The task queue is unreachable → `503 IndexingUnavailableError`: neither the document nor the file
+  is stored, and repeating the request is safe.
+- Everything from parsing on happens after the response. What it refuses arrives in the document's
+  `failure` (US-R12), with the identity and the `details` an error response would have carried:
+  - the file cannot be parsed → `DocumentParseError`;
+  - fewer than `MIN_EXTRACTED_TEXT_CHARS` extracted → `EmptyDocumentError`;
+  - text longer than `MAX_PARSED_TEXT_LENGTH` after parsing → `ParsedTextTooLargeError`;
+  - more than `MAX_CHUNKS_PER_DOCUMENT` chunks produced → `TooManyChunksError`.
+- A document whose first upload failed stays, with `status: "failed"` and nothing to search, until
+  its owner replaces or deletes it.
+- The request's time is within `ACCEPT_P95_BUDGET` (p95) for a file at the upper bound of
+  `MAX_UPLOAD_SIZE`; one indexing run is within `INDEXING_P95_BUDGET` (p95).
 - Chunks are cut with a `CHUNK_WINDOW_TOKENS` window and `CHUNK_OVERLAP_TOKENS` overlap, measured by
   `EMBEDDING_MODEL`'s tokenizer; a chunk does not exceed the model's maximum input length, or the
   embedder would silently truncate the text.
@@ -186,17 +204,21 @@ The acceptance criteria reference parameters by symbolic name; the values are fi
 > As an Owner, I want to replace a document's content in one call, so that consumers never observe a gap or a half-indexed state.
 
 **AC:**
-- The replacement is performed against an existing `document_id`; on success, `200`, and the
-  `document_id` does not change.
-- All the document's previous chunks are replaced by new ones; none from the previous version remain
-  (the document's chunk count equals the number produced from the new file).
-- A search running concurrently with a replacement returns either only the old chunks or only the new
+- The replacement is performed against an existing `document_id`; on success, `202`,
+  `status: "pending"`, and the `document_id` does not change.
+- Until the new upload is indexed, a search returns the previous content. Once it is, all the
+  document's previous chunks are replaced by new ones; none from the previous version remain (the
+  document's chunk count equals the number produced from the new file).
+- A search running concurrently with the swap returns either only the old chunks or only the new
   ones — a mixture of versions is not permissible.
-- Any validation or pipeline error (the same codes as in US-R01) leaves the previous version
-  untouched: a later search returns the old content.
+- A refusal the request itself finds, and a failure of the indexing afterwards (the same identities
+  as in US-R01), both leave the previous content untouched: a later search returns it. After a
+  failed indexing the document reads `status: "failed"` while its previous content is still served.
+- A replacement accepted while an earlier upload is still pending supersedes it: only the newest
+  upload is indexed.
 - Replacing a document that belongs to someone else, or does not exist → `404 NotFoundError`.
-- The document's name is updated if one was passed; otherwise the previous one is kept.
-- The replacement time is within `INGESTION_P95_BUDGET` (p95).
+- The document's name is updated at once if one was passed; otherwise the previous one is kept.
+- The time budgets are those of US-R01.
 
 ### US-R03: Searching for relevant fragments
 
@@ -213,6 +235,9 @@ The acceptance criteria reference parameters by symbolic name; the values are fi
 - A query longer than `MAX_QUERY_LENGTH` → `422 InvalidPayloadError`.
 - An empty query → `422 InvalidPayloadError`.
 - A search against someone else's `document_id`, or one that does not exist → `404 NotFoundError`.
+- A search against a document none of whose uploads has been indexed → `409 DocumentNotReadyError`,
+  with the document's `status` in `details`. A document that was indexed once is always searchable:
+  a pending or failed replacement does not take its content away.
 - A search does not change the document's state: an identical repeat request gives an identical
   answer.
 - Similarity is cosine over L2-normalized vectors; the query is embedded by the same `EMBEDDING_MODEL`
@@ -226,9 +251,10 @@ The acceptance criteria reference parameters by symbolic name; the values are fi
 > As an Owner, I want to read a document's metadata, so that I can confirm what is stored without downloading it.
 
 **AC:**
-- The response contains the `document_id`, the name, the chunk count, the creation time and the time
-  of the last change.
-- Neither the source file nor the document's full text is returned (the service is not a file store).
+- The response contains the `document_id`, the name, the format, the chunk count, the creation time,
+  the time of the last change, and the last upload's `status` and `failure` (US-R12).
+- Neither the source file nor the document's full text is returned: the service keeps the file to
+  index it again, not to serve it back.
 - A document that belongs to someone else, or does not exist → `404 NotFoundError`.
 
 ### US-R05: Deleting a document
@@ -236,7 +262,8 @@ The acceptance criteria reference parameters by symbolic name; the values are fi
 > As an Owner, I want to delete a document, so that its content stops being retrievable.
 
 **AC:**
-- A successful deletion → `204`; the chunks are deleted along with the document.
+- A successful deletion → `204`; the chunks and the stored files are deleted along with the
+  document, in any `status`. An indexing of it that is still queued or running writes nothing.
 - A later search or `get` by that `document_id` → `404 NotFoundError`.
 - Deleting the same `document_id` again → `404` (the operation is idempotent by observable effect: the
   document is not there).
@@ -280,7 +307,9 @@ The acceptance criteria reference parameters by symbolic name; the values are fi
 - The limit is applied after `holahost-auth` and before the handler; the key is the `client_id`+`sub`
   pair from the token.
 - Exceeding it → `429` with a `Retry-After` header.
-- The defaults are `RATE_LIMIT_DEFAULT`; an override per `client_id` is set by the service's config.
+- The defaults are `RATE_LIMIT_DEFAULT`, with `RATE_LIMIT_INGEST` for uploads and
+  `RATE_LIMIT_STATUS` for reading a document; an override per `client_id` is set by the service's
+  config.
 - After a container restart the current window's counter starts again (a consequence of A-8).
 
 ### US-R09: The error contract
@@ -304,7 +333,8 @@ The acceptance criteria reference parameters by symbolic name; the values are fi
   framework specification): the gateway does not rewrite the path, so a bare `/health` is unreachable
   from outside and the deploy's smoke check would never get to it.
 - The response confirms that the database is reachable and the embedding model is loaded; either of
-  them not being ready → a non-`200`.
+  them not being ready → a non-`200`. The task queue is not part of readiness: search and reading
+  work without it, and an upload says so itself (`503`, US-R01).
 - The container listens on port 8080 and is attached to the `backbone` network; the port is not
   published outside.
 
@@ -320,16 +350,37 @@ The acceptance criteria reference parameters by symbolic name; the values are fi
 - The incoming request's `X-Request-ID` is logged and propagated into every outgoing call.
 - The logs are structured (JSON) and the set of fields is governed by an allowlist.
 
+### US-R12: Following an upload to its outcome
+
+> As an Owner, I want to see whether my upload was indexed or why it was not, so that I can act without guessing.
+
+**AC:**
+- A document's metadata carries `status` — `pending`, `indexed` or `failed` — and `failure`, which is
+  `null` unless the status is `failed`.
+- `failure` is `{ code, details }` and obeys the rule of the error contract (US-R09): `code` is the
+  refusal's identity, and one identity always has the same set of keys in `details`.
+- `status` and `failure` describe the last upload. The chunk count, the format and the time of the
+  last change describe the content a search serves; a chunk count of `0` means nothing is
+  searchable yet.
+- An accepted upload always ends `indexed` or `failed`:
+  - restarting the worker or the task queue in between does not lose it;
+  - an indexing that keeps dying ends `failed` after `MAX_INDEXING_ATTEMPTS` starts;
+  - an indexing longer than `INDEXING_TIME_LIMIT` ends `failed`.
+- A caller reads the status of one document no more often than `STATUS_POLL_INTERVAL`. Reads of a
+  document have a limit of their own, `RATE_LIMIT_STATUS` (US-R08), so that following uploads does
+  not spend what a caller has for searching; a caller following many uploads at once spaces its
+  reads to fit it.
+
 ### 2.12 Coverage of the user journey map (§1.3)
 
 | Transition on the map | Covered by |
 |---|---|
-| `absent → creating → indexed` (create) | US-R01 |
-| `creating → absent` (a pipeline error) | US-R01 |
-| `indexed → replacing → indexed` (replace, success and error) | US-R02 |
-| `indexed → indexed` (search) | US-R03 |
-| `indexed → indexed` (get) | US-R04 |
-| `indexed → absent` (delete) | US-R05 |
+| `absent → pending` (create) | US-R01 |
+| `pending → indexed`, `pending → failed` (the worker) | US-R01, US-R12 |
+| `indexed → pending`, `failed → pending`, `pending → pending` (replace) | US-R02 |
+| search, with and without indexed content | US-R03 |
+| get, in every state | US-R04, US-R12 |
+| `pending → absent`, `indexed → absent`, `failed → absent` (delete) | US-R05 |
 | Operations with another `sub` → 404 | US-R06 |
 | 401 / 403 on any operation | US-R07 |
 | 429 on any operation | US-R08 |
@@ -341,9 +392,11 @@ The acceptance criteria reference parameters by symbolic name; the values are fi
 
 ### 3.1 System architecture
 
-A self-contained deploy unit per the framework specification: the application container plus a
-Postgres container in its own compose project, on the `backbone` network (external). It is deployed to
-every platform environment (dev / staging / prod, Stage 11), but the entry path differs.
+A self-contained deploy unit per the framework specification, in its own compose project: the
+application container on the `backbone` network (external), and three containers only the project
+itself reaches — Postgres, the task queue's broker, and the worker that indexes uploads (framework
+specification, "Brief: work outside the request"). It is deployed to every platform environment
+(dev / staging / prod, Stage 11), but the entry path differs.
 
 ```mermaid
 flowchart LR
@@ -355,8 +408,14 @@ flowchart LR
     subgraph DEV [dev]
         CLI[guest-reply or another CLI tool] -->|HTTP to localhost:port| API2[rag-documents<br/>the port is published on the developer's host]
     end
-    API1 --> PG1[(Postgres 16 + pgvector)]
-    API2 --> PG2[(Postgres 16 + pgvector)]
+    subgraph PRJ [the service's compose project — the same in every environment]
+        API[the application] -->|the upload, in one transaction| PG[(Postgres 16 + pgvector)]
+        API -->|a task: identifiers only| MQ[(RabbitMQ)]
+        MQ --> WRK[the worker<br/>the same image, another command]
+        WRK -->|the file out, the chunks in| PG
+    end
+    API1 -.-> API
+    API2 -.-> API
 ```
 
 | Environment | Entry | Who calls |
@@ -372,13 +431,16 @@ protection is the same in both paths — offline JWT validation and its own per-
 US-R08).
 
 The service makes no inter-service calls: it calls nobody, it is called. The only possible outgoing
-request is a JWKS re-fetch on an unknown `kid`.
+request is a JWKS re-fetch on an unknown `kid`. The task queue is not an exception: the broker is the
+service's own container, and nothing outside the compose project publishes to it or reads from it.
 
 | Component | Choice | Purpose |
 |---|---|---|
-| Application | a Python 3.12 container, uvicorn, port 8080 | the service's HTTP API |
-| Database | `pgvector/pgvector:pg16`, a container in the service's compose project, with a named volume | documents, chunks, vectors |
-| Embedding model | loaded into memory at process start | embedding on ingest and on search |
+| Application | a Python 3.12 container, uvicorn, port 8080 | the service's HTTP API: it accepts uploads and answers searches |
+| Worker | a second container of the same image, started with Celery's command instead of uvicorn's; one process, one task at a time | indexing: parse → chunk → embed → persist |
+| Task queue | RabbitMQ, the official image, a container in the service's compose project, with a named volume and a fixed hostname | holds the indexing tasks between acceptance and the worker; identifiers only |
+| Database | `pgvector/pgvector:pg16`, a container in the service's compose project, with a named volume | documents, chunks, vectors, the uploaded files |
+| Embedding model | loaded into memory at process start, in the application and in the worker alike | embedding on search and on indexing |
 | Entry | the platform compose project's nginx (`/rag-documents/*`) | checking `x-origin-secret`, the per-IP `limit_req`, setting `X-Request-ID` |
 | Tokens | the dev minter (ADR C-4), with JWKS cached in the process | offline JWT validation |
 
@@ -403,8 +465,8 @@ backend/
     application/
       dto/                  # use-case commands and results, primitives only
       ports/                # Protocols for external dependencies, by group: parsing and chunking,
-                            # embeddings, vector search, repositories, the owner scope, rate
-                            # limit, unit of work
+                            # embeddings, vector search, repositories, the stored files, the
+                            # indexing queue, the owner scope, rate limit, unit of work
       use_cases/            # orchestration on top of the ports
       exceptions/
     infrastructure/
@@ -417,23 +479,34 @@ backend/
       vector/               # pgvector queries, one adapter per stack: sqlalchemy_vector_search,
                             # django_vector_search
       ingestion/            # pymupdf / python-docx / plain-text parsers, the chunker
+      queue/                # the task queue, written once for both stacks: Celery's
+                            # configuration and the adapter that publishes a task
     interface/
       http/                 # what both stacks share, with no framework in it: the base path, the
                             # edge's values, the error contract, the process-wide singletons, what
                             # each route does once its request is parsed
+      tasks/                # the worker-side peer of http/, written once for both stacks: what a
+                            # task does once its message is read
       fastapi/              # the FastAPI binding: the router, request/response schemas, the
                             # published error models, the composition of the SQLAlchemy-side adapters
       django/               # the Django REST Framework binding: views, serializers, URL patterns,
                             # the composition of the Django-side adapters
-    scripts/                # the composition root: an entry point per web stack
-                            # (bootstrap_fastapi, bootstrap_django), each migration tool's command
-                            # line (alembic_manage, django_manage), and the two commands that name
-                            # no stack — the ASGI target and the migration step
+    scripts/                # the composition root: an entry point per web stack for the
+                            # application (bootstrap_fastapi, bootstrap_django) and for the worker
+                            # (worker_fastapi, worker_django), each migration tool's command line
+                            # (alembic_manage, django_manage), and the three commands that name no
+                            # stack — the ASGI target, the Celery target and the migration step
 ```
 
 Dependencies are injected into a use case's constructor as Protocol types from `application/ports/`;
 the concrete implementations are assembled in `scripts/` once at process start (the embedding model
 and the connection pool live as long as the process does).
+
+The application and the worker are two processes over one code base. They share everything inside
+the ports and each stack's storage adapters; what differs is the interface that calls a use case — a
+route in `interface/http/`, a task in `interface/tasks/` — and the entry point that starts the
+process. The task layer obeys the same import contracts as the route layer: it names neither stack,
+and each stack's worker entry point hands it that stack's composition of the adapters.
 
 Not everything in this tree belongs to the service. `config/logging.py` declares only the service's own
 event fields; `application/ports/{exceptions,uow}.py` re-export platform types; `infrastructure/db/`
@@ -457,8 +530,9 @@ repositories are Protocols in `application/ports/`, not in `domain/`. There are 
 | Layer | Choice |
 |---|---|
 | Language | Python 3.12 |
-| HTTP | FastAPI + uvicorn (one worker), with **synchronous** `def` endpoints; or Django REST Framework on Django's ASGI handler under the same uvicorn, with synchronous views (ADR A-16) |
+| HTTP | FastAPI + uvicorn (one server process), with **synchronous** `def` endpoints; or Django REST Framework on Django's ASGI handler under the same uvicorn, with synchronous views (ADR A-16) |
 | Concurrency model | sync handlers run in a threadpool; a database write occupies a pool thread rather than the event loop; no async stack is introduced — ADR A-9 |
+| Background work | Celery ≥ 5.7 over RabbitMQ 4: one durable quorum queue with the broker's own delivery limit switched off, publisher confirms, acknowledgement after the task; the worker runs the prefork pool with one child process. Celery's retries and delayed tasks are not used — ADR A-18, A-20, A-21 |
 | Chunking | the `langchain` stack is used throughout: here `langchain-text-splitters`, while the chat models of the same stack live in `llm-client` |
 | Database | Postgres 16 with the `pgvector` extension |
 | Database access | SQLAlchemy Core 2.0 over `psycopg[binary,pool]` (psycopg 3), no ORM; or Django ORM 5.2 over the same driver and its pool, with models that are rows rather than entities (ADR A-16) |
@@ -469,7 +543,7 @@ repositories are Protocols in `application/ports/`, not in `domain/`. There are 
 | Validation | Pydantic v2; on the Django stack, DRF serializers over the platform's strict fields, refusing what Pydantic refuses and for the same `details.field` |
 | Authorization | the shared `holahost-auth` library (ADR A-5) |
 | The platform's shared libraries | `holahost-observability` (the JSON logger and the allowlist), `holahost-http` (the error envelope, the edge's middleware and their order, the exception → answer mapping), `holahost-auth` (JWT validation and its config, which reads the environment itself), `holahost-db` (the storage-failure contract, the UoW port, the Postgres settings, role provisioning) — none of which knows a web framework or an ORM — and their bindings to each stack under the same names: `holahost-fastapi` and `holahost-sqlalchemy`, `holahost-django` — framework specification, "Reusable shared entities" |
-| Tests | pytest, with fakes for the ports |
+| Tests | pytest, with fakes for the ports; Postgres and RabbitMQ as containers the suite starts itself |
 | Logs | structured JSON on stdout, with a field allowlist |
 
 ### 3.5 Data storage and lifecycle
@@ -478,13 +552,21 @@ repositories are Protocols in `application/ports/`, not in `domain/`. There are 
 |---|---|---|
 | A document's metadata | Postgres | until an explicit `delete`; there is no TTL |
 | Chunks and vectors | Postgres, a `vector(384)` column | together with the document, by cascade |
-| The source file | **not stored** | it lives for the duration of the request and is discarded after the response; the upload's body is meanwhile spooled into an anonymous temporary file (§3.8, "Parsing") |
+| The source file | Postgres, a `bytea` column of a table of its own | as long as the content it produced is served; a file that was superseded or failed is deleted at once. Together with the document, by cascade |
+| An indexing task | RabbitMQ, a durable queue on a named volume | from acceptance until the worker finishes with it; it holds identifiers, never content |
 | Rate-limit counters | process memory | until a restart (US-R08) |
 | The JWKS cache | process memory | until a restart, or an unknown `kid` |
 
-The source file is deliberately not kept: the service is an index, not a file store. The consequence
-is that reindexing after a change of embedding model requires the owner to upload the files again;
-that is accepted and will become the responsibility of the asynchronous extension.
+The source file is kept (ADR A-19), for two reasons. The worker needs it after the request has
+answered, and indexing a document again — after a change of the parser, the chunking or the
+embedding model — needs it for as long as the document lives; a file that was not kept cannot be
+asked back from its owner afterwards. The service still does not serve it: there is no route that
+returns a file. A document holds at most two files at a time: the one whose content is served, and
+the one being indexed.
+
+Nothing but the file and the chunks is content. A task's message carries the document's identifier,
+the upload's version and the owner — so that a broker that lost its volume, or one that someone read,
+gave away no document.
 
 ### 3.6 Vector search
 
@@ -498,28 +580,42 @@ Recall is 100 %, the query plan is predictable, and there are no index parameter
 | Parameter | Value | Rationale |
 |---|---|---|
 | `ALLOWED_MIME_TYPES` | `application/pdf`, `application/vnd.openxmlformats-officedocument.wordprocessingml.document`, `text/markdown`, `text/plain` | the formats a parser exists for; no OCR is applied |
-| `MAX_UPLOAD_SIZE` | 8 MiB | nginx's `client_max_body_size` is set to the same value; below the API Gateway's payload ceiling |
+| `MAX_UPLOAD_SIZE` | 8 MiB | nginx's `client_max_body_size` is set to the same value; below the API Gateway's payload ceiling (10 MB), which moving indexing out of the request does not lift — a larger file needs an upload path that goes around the gateway (E-4) |
 | `MAX_DOCUMENT_NAME_LENGTH` | 200 characters | a display name, not an identifier |
 | `MIN_EXTRACTED_TEXT_CHARS` | 200 | cuts off empty and image-only PDFs |
-| `MAX_PARSED_TEXT_LENGTH` | 200,000 characters | together with the chunking window this gives ≈500 chunks — the upper end that fits the ingest budget |
+| `MAX_PARSED_TEXT_LENGTH` | 2,000,000 characters | together with the chunking window this gives ≈5,000 chunks — a document of several hundred pages. The request's time no longer bounds it; indexing time and the search within one document do |
 | `CHUNK_WINDOW_TOKENS` | 120 | must be ≤ 128, MiniLM-L12's maximum input, or the embedder silently truncates the chunk |
 | `CHUNK_OVERLAP_TOKENS` | 16 | preserves the context at a window boundary |
-| `MAX_CHUNKS_PER_DOCUMENT` | 500 | the ceiling on ingest time and on the volume searched per document |
+| `MAX_CHUNKS_PER_DOCUMENT` | 5,000 | the ceiling on indexing time and on the volume an exact search scans per document (A-7) |
 | `EMBEDDING_MODEL` | `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` | multilingual (guidebooks are not only in English), 384 dimensions, runs on CPU; the fully-qualified name is mandatory — `fastembed`'s model registry rejects the short one |
 | `EMBEDDING_DIM` | 384 | the model's dimensionality |
 | `SEARCH_TOP_K` | 5 | as many fragments as fit a caller's prompt without crowding out the instruction |
 | `SIMILARITY_THRESHOLD` | 0.30 (cosine) | a starting value, calibrated on real guidebooks; set by config rather than in code |
 | `MAX_QUERY_LENGTH` | 4000 characters | the length of a guest message from which a query is built |
-| `INGESTION_P95_BUDGET` | 20 s | headroom under the synchronous integration ceiling (30 s). The figure is derived from the ceiling rather than measured: at 500 chunks it is ~0.04 s per chunk for parsing plus embedding. The budget is to be measured at first implementation; if the measurement does not fit, `MAX_CHUNKS_PER_DOCUMENT` is lowered rather than the budget raised — the integration ceiling does not move. The need for files that do not fit this budget is served by extension E-1, not by loosening the limits |
+| `ACCEPT_P95_BUDGET` | 2 s | reading the body, one transaction that writes the file, and one confirmed publish; far under the integration ceiling (30 s), which an upload no longer approaches |
+| `INDEXING_P95_BUDGET` | 5 min | half of the time limit below, so that the alarm on it fires before uploads start failing. Derived, not measured: at 5,000 chunks and ~0.04 s per chunk for parsing plus embedding, a document at the limit takes ~200 s |
+| `INDEXING_TIME_LIMIT` | 10 min | the run checks it itself — after each stage and between embedding batches — and past it ends the upload `failed`; three times the derived time of a document at the limit |
+| `INDEXING_HARD_TIME_LIMIT` | 11 min | the backstop for a run stuck inside one call, where its own check cannot happen: the pool kills the process and the task is delivered again. Under RabbitMQ's acknowledgement timeout (30 min), past which the broker would take the task back by itself |
+| `MAX_INDEXING_ATTEMPTS` | 3 | starts of the indexing of one upload, counted in the database; a process killed mid-run — out of memory, the hard limit, a rollout — is a spent start. Past it the upload ends `failed` |
+| Embedding batch | 256 chunks | the embedder is called a batch at a time, so the time limit is checked every ~10 s of embedding rather than once after all of it, and the worker's peak memory does not grow with the document |
+| Pause while the database is unreachable | 1 s, doubling, at most 60 s | the worker waits inside the run, holding its task and what it has computed, and tries the same transaction again. No count limit: nothing can be recorded while the database is away, and indexing resumes by itself once it is back |
+| `INDEXING_PUBLISH_TIMEOUT` | 2 s | the publish runs inside the request's transaction, which holds the document's lock; a broker that does not confirm in this time is an unreachable one |
+| Chunk insert batch | 500 rows per statement | one statement for 5,000 rows does not fit the query timeout below, and a statement per row holds the document's lock for thousands of round trips |
+| `STATUS_POLL_INTERVAL` | 1 s, doubling, at most 10 s, per document | a caller's side of the contract: a typical document is indexed in seconds, a large one in minutes |
 | `SEARCH_P95_BUDGET` | 500 ms | embedding the query plus one database query |
-| `RATE_LIMIT_DEFAULT` (search/get) | 600 req/hour per `client_id`+`sub` pair | the default from the framework specification |
-| `RATE_LIMIT_INGEST` (create/replace) | 60 req/hour on the same pair | ingest is two orders of magnitude more expensive than search |
+| `RATE_LIMIT_DEFAULT` (search/delete) | 600 req/hour per `client_id`+`sub` pair | the default from the framework specification |
+| `RATE_LIMIT_INGEST` (create/replace) | 60 req/hour on the same pair | an accepted upload is cheap for the request and expensive for the worker; the limit bounds how fast one caller fills the queue. A bulk upload beyond it is a config override for that caller, not a change of the default |
+| `RATE_LIMIT_STATUS` (get) | 3,600 req/hour on the same pair | reading a document is one row, the cheapest request there is, and it is what the two-phase contract makes callers repeat: at `STATUS_POLL_INTERVAL` one pending document costs up to 360 reads an hour. A bucket of its own keeps that from being paid out of the search limit; it covers ten documents followed at once |
 | `JWT_CLOCK_SKEW` | 30 s | from the framework specification |
-| Database query timeout | 5 s | keeps a hung query from holding a worker |
+| Database query timeout | 5 s | keeps a hung query from holding a thread of the application, or the worker's one run |
+| Database lock wait timeout | 2 s | how long a transaction waits for a document another one holds before it gives up and is retried (§8.7) |
 
 A constraint on replicas: the limit counters live in process memory, so the service is designed for **a
 single instance**; when it is scaled, the limit is either divided by N or moved to shared storage
-(US-R08).
+(US-R08). The worker is likewise designed as **one process**: a second one corrupts nothing — every
+write re-checks the upload's version under the document's row lock — but it doubles the memory the
+embedding model takes, and two uploads of one document can then be indexed at once, the older one
+for nothing (E-3).
 
 ### 3.8 Security
 
@@ -531,7 +627,9 @@ single instance**; when it is scaled, the limit is either divided by N or moved 
 | Secrets (dev) | both database passwords — the application role's and the bootstrap superuser's — come from the dev environment's `.env`; only `.env.example` reaches git |
 | Secrets (staging / prod) | AWS Secrets Manager, **two** secrets: `db-password` (the application role) and `db-superuser-password` (the database container's bootstrap superuser). They are created by the service's own Terraform root (framework specification, "A microservice's infrastructure and CI/CD") with values filled in by hand once; they are not baked into the image and are not stored in the compose file's env. The values are required to differ — see "Database roles" above. Rotating `db-password` completes on the **next rollout**, not on a restart: the role's password is changed by the provisioning step, while the postgres image sets it only at initdb |
 | Input | the body size is bounded by nginx and re-checked by the application; the MIME type is determined from the content rather than from the client's header |
-| Parsing | no external utilities are invoked; no OCR and no execution of embedded content. The source is not stored as an artefact (A-10): no bucket, no column, no path — after the response it is unreachable. The application does not, and cannot, guarantee that plaintext never touches disk: Starlette spools an upload's body into an anonymous temporary file (no name in the filesystem, with the blocks freed by the kernel when the descriptor closes, including on a process crash), and whatever sits in process memory can reach disk through swap or a core dump. That is a set of host properties — no swap, dumps disabled, an encrypted volume — and it is settled where the instance is defined |
+| Parsing | no external utilities are invoked; no OCR and no execution of embedded content. It runs in the worker, a process that serves no request: a file that crashes or exhausts the parser takes down one indexing run, not the API |
+| The stored file | in the database, under the same row-level security as the chunks cut from it (A-19) — the same content in another form, so it adds a table but no new class of data, no bucket and no second isolation mechanism. No route returns it. Its bytes on disk are the database volume's; whether that volume is encrypted is a property of the host. Before it is stored, Starlette spools an upload's body into an anonymous temporary file (no name in the filesystem, with the blocks freed by the kernel when the descriptor closes, including on a process crash), and whatever sits in process memory can reach disk through swap or a core dump — host properties again, settled where the instance is defined |
+| The task queue | on the compose project's own network only, never on `backbone`, with no port published. Its credentials are fixed and not secret, deliberately: a message holds identifiers, and nothing can reach the broker that is not already inside one of the service's containers, where the database password is. A forged or replayed message makes the worker re-check a document it may index anyway; a purged queue leaves uploads `pending` — a loss of availability, not of data. A secret here would cost a resource per environment and a rotation procedure, and protect nothing |
 | SQL | parameterised SQLAlchemy Core queries only; there is no SQL concatenation |
 | Responses | errors carry no stack trace, no paths and no document content; `401` carries no reason |
 | CORS | not configured: in this iteration no browser reaches the service — the frontend works through an Orchestration Service. That is a constraint of the iteration rather than a prohibition; direct browser access is the platform-wide extension S-4, and it requires an edit to the framework specification's `auth` client registry |
@@ -539,10 +637,12 @@ single instance**; when it is scaled, the limit is either divided by N or moved 
 
 ### 3.9 Out of scope for this iteration
 
-- Asynchronous indexing, a queue, a worker (described as an extension below).
+- Files larger than `MAX_UPLOAD_SIZE` (extension E-4) and indexing the stored corpus again
+  (extension E-5).
+- More than one worker process, a dead-letter queue, priorities between tasks.
 - Multi-document search and an ANN index.
 - Local grants and access by a non-owner.
-- Storing source files and serving them back.
+- Serving source files back.
 - OCR and image-only PDFs; extracting text from DOCX tables.
 - Hybrid search (BM25 + vector) and a reranker.
 - Versioning documents and a change history.
@@ -555,18 +655,31 @@ sequenceDiagram
     participant CLI as guest-reply
     participant NX as nginx
     participant API as rag-documents
-    participant EMB as the embedding model (in-process)
+    participant MQ as RabbitMQ
+    participant WRK as the worker
+    participant EMB as the embedding model (in each process)
     participant PG as Postgres+pgvector
 
     CLI->>NX: create document (the file, a name, Bearer)
     NX->>API: proxying + X-Request-ID
     API->>API: holahost-auth -> rate limit -> size and MIME validation
-    API->>API: parsing -> chunking
-    API->>EMB: embedding the chunks
-    EMB-->>API: the vectors
-    API->>PG: transaction: the document + the chunks
-    PG-->>API: commit
-    API-->>CLI: 201 document_id
+    API->>PG: transaction: the document (pending) + the file
+    API->>MQ: the task (document_id, version, owner)
+    MQ-->>API: confirmed
+    API->>PG: commit
+    API-->>CLI: 202 document_id, status pending
+
+    MQ->>WRK: the task
+    WRK->>PG: transaction: count the attempt, read the file
+    WRK->>WRK: parsing -> chunking
+    WRK->>EMB: embedding the chunks
+    EMB-->>WRK: the vectors
+    WRK->>PG: transaction: the chunks, status indexed
+    WRK-->>MQ: acknowledged
+
+    CLI->>NX: get document (polling)
+    NX->>API: proxying + X-Request-ID
+    API-->>CLI: 200 status indexed
 
     CLI->>NX: search (document_id, the query text, Bearer)
     NX->>API: proxying + X-Request-ID
@@ -596,6 +709,8 @@ The values of the parameters the invariants reference are in §3.7.
 | `ChunkIndex` | `int` | ≥ 0; unique within a document and without gaps |
 | `PageNumber` | `int \| None` | if set, ≥ 1; `None` for formats without pages |
 | `Embedding` | `tuple[float, ...]` | length = `EMBEDDING_DIM`; every value finite (no `NaN`/`inf`); L2 norm = 1 within a tolerance of 1e-6 |
+| `DocumentStatus` | an enumeration | `pending`, `indexed`, `failed` — the state of the last upload (§1.3.1) |
+| `IndexingFailure` | `(code: str, details: mapping)` | `code` is non-empty — the identity of what refused the upload (§7.6); `details` holds only JSON scalars |
 
 Normalising an `Embedding` is an invariant rather than an operation for the caller: the constructor
 accepts an already-normalized vector and rejects the rest, so cosine in a search reduces to a dot
@@ -614,20 +729,36 @@ an entity (§4.4). Both are defined in `application/ports/` next to their ports.
 |---|---|---|
 | `id` | `DocumentId` | |
 | `owner` | `OwnerSubject` | assigned at creation |
-| `name` | `DocumentName` | the only mutable field |
-| `mime_type` | `MimeType` | the source file's format; the file itself is not stored |
-| `chunk_count` | `int` | 1…`MAX_CHUNKS_PER_DOCUMENT` |
+| `name` | `DocumentName` | a label: changed by a replacement that passes one, at once and whatever becomes of the upload |
+| `mime_type` | `MimeType` | the format of the content a search serves; until something is indexed, the format of the first upload |
+| `chunk_count` | `int` | 0…`MAX_CHUNKS_PER_DOCUMENT`; the chunks a search serves |
+| `status` | `DocumentStatus` | the state of the last upload |
+| `failure` | `IndexingFailure \| None` | why the last upload failed |
+| `version` | `int` | the number of the last upload: 1 at creation, +1 with every replacement |
+| `attempts` | `int` | how many times the indexing of the last upload has started |
 | `created_at` | `datetime` (UTC, aware) | |
 | `updated_at` | `datetime` (UTC, aware) | ≥ `created_at` |
 
-**Invariants:** `owner` is immutable after creation — transferring ownership is not provided for in
-this iteration; `chunk_count` ≥ 1, meaning a document with no chunks does not exist as a state (an
-empty document is rejected at the parsing stage rather than created and deleted); `updated_at` changes
-on a content replacement and on a rename.
+The fields fall into two groups, and the split is what a caller reads (US-R12). `status`, `failure`,
+`version` and `attempts` describe the **last upload**. `mime_type`, `chunk_count` and the chunks
+describe **what a search serves** — the last upload that was indexed — and a pending or failed
+upload does not touch them.
 
-**Lifecycle:** created together with its full set of chunks in one transaction, replaced whole with
-the `id` preserved, and deleted together with its chunks; no intermediate states exist on the outside
-(§1.3.1).
+**Invariants:** `owner` is immutable after creation — transferring ownership is not provided for in
+this iteration; `failure` is set if and only if `status` is `failed`; a document whose `status` is
+`indexed` has `chunk_count` ≥ 1, and `chunk_count` is 0 only until the first upload is indexed (an
+upload that yields no text ends `failed` rather than as an empty index); `version` ≥ 1 and never
+decreases; `attempts` ≥ 0 and returns to 0 with every new upload; `updated_at` changes on exactly
+two events — the served content is swapped, or the name changes — and on nothing else: not when an
+upload is accepted, counted or failed.
+
+**Lifecycle:** created `pending` with no chunks; each upload ends by a transition the worker makes —
+to `indexed`, taking the upload's chunks and format whole, or to `failed`, taking only the reason;
+a replacement opens the next upload with the `id` preserved and the served content untouched;
+deleted together with its chunks and its files, from any state (§1.3.1). Both of the worker's
+transitions are valid only from `pending`. Whether a run still belongs to the last upload is not the
+entity's question but the use case's, answered under the document's row lock (§8.6): that check is
+what turns a late or repeated run of the worker into a no-op.
 
 ### 4.3 `Chunk`
 
@@ -660,44 +791,49 @@ nor a lifecycle, and it lives inside one call. A similarity score (`SimilaritySc
 application layer — see §4.1) belongs to the query-chunk pair rather than to the chunk, and it is
 returned alongside it without becoming one of its fields.
 
+The stored file is not an entity either. It has no behaviour and no invariant beyond belonging to one
+upload of one document; the use cases put it and take it through a port of its own (§8.0), and a read
+of a document never loads it.
+
 ---
 
 ## Stage 5. Use Cases
 
-There is a single actor everywhere — the calling client with an s2s token; in the input it is
-represented by the token subject, which comes from the middleware rather than from the request body.
-At a use case's boundary there are only primitives and bytes; the VOs and entities from §4 live
-inside.
+The actor of the first five is the calling client with an s2s token; in the input it is represented
+by the token subject, which comes from the middleware rather than from the request body. The sixth
+has no caller: it is started by a task from the queue, and its owner comes from the task. At a use
+case's boundary there are only primitives and bytes; the VOs and entities from §4 live inside.
 
 ### UC-R1. Create a document
 
 - **Actor:** Owner
 - **Input:** `owner: str`, `name: str`, `content: bytes`, `mime_type: str`
 - **Output:** `DocumentView` — the document's representation (identifier, name, format, chunk count,
-  creation and modification time); the same for creation, replacement and reading
-- **Flow:** checks the size and the MIME type, parses the content into text with page provenance,
-  cuts it into chunks with the model's tokenizer, computes the embeddings, then writes the document
-  and all its chunks in a single transaction. Any error before the commit leaves the storage
-  untouched.
+  status and failure, creation and modification time); the same for creation, replacement and
+  reading
+- **Flow:** checks the size, the MIME type and the name, then in a single transaction writes the
+  document as `pending`, stores the file and queues the indexing of this upload. If the queue does
+  not confirm the task, the transaction is rolled back and nothing is stored. The content is not
+  parsed here.
 
 ### UC-R2. Replace a document
 
 - **Actor:** Owner
 - **Input:** `document_id: str`, `owner: str`, `content: bytes`, `mime_type: str`, `name: str | None`
 - **Output:** `DocumentView` with the same identifier
-- **Flow:** checks that the document belongs to the owner, runs the same pipeline as creation up to
-  the point the transaction opens; inside the transaction it deletes the previous chunks and writes
-  the new ones, updating the metadata. `document_id` is preserved, and on an error the previous
-  version stays intact.
+- **Flow:** checks the size, the MIME type and the name, then in a single transaction, under the
+  document's row lock, checks that the document belongs to the owner, opens the next upload — the
+  next version, `pending` — stores its file in place of one still waiting, and queues its indexing.
+  The served content is not touched: it changes when the worker finishes (UC-R6).
 
 ### UC-R3. Search for fragments
 
 - **Actor:** Consumer
 - **Input:** `document_id: str`, `owner: str`, `query: str`
 - **Output:** `list[(chunk_id: str, text: str, page: int | None, score: float)]`
-- **Flow:** checks that the document belongs to the owner, embeds the query with the same model as
-  the chunks, and selects the top K by cosine distance from the storage with a threshold cut-off. An
-  empty result is a valid answer, not an error.
+- **Flow:** checks that the document belongs to the owner and that something of it was indexed,
+  embeds the query with the same model as the chunks, and selects the top K by cosine distance from
+  the storage with a threshold cut-off. An empty result is a valid answer, not an error.
 
 ### UC-R4. Read a document's metadata
 
@@ -712,37 +848,66 @@ inside.
 - **Actor:** Owner
 - **Input:** `document_id: str`, `owner: str`
 - **Output:** nothing
-- **Flow:** checks ownership and deletes the document together with its chunks in a single
-  transaction.
+- **Flow:** checks ownership and deletes the document together with its chunks and its files in a
+  single transaction.
 
-In all five, the ownership check gives the same outcome for someone else's document and for a
+### UC-R6. Index a document
+
+- **Actor:** none — a task from the queue
+- **Input:** `document_id: str`, `version: int`, `owner: str`
+- **Output:** what the run came to — indexed, failed with a reason, or nothing to do
+- **Flow:** in a first transaction, under the document's row lock, checks that this upload is still
+  the last one and still `pending`, counts the attempt and reads the file; outside any transaction
+  parses it into text with page provenance, cuts it into chunks with the model's tokenizer and
+  computes the embeddings; in a second transaction, under the lock again and after the same check,
+  replaces the document's chunks and marks the upload `indexed`. A refusal of the file ends the
+  upload `failed` with that refusal as the reason, through the same check. A run that finds a newer
+  upload, a finished one or no document does nothing: the task was superseded, repeated or outlived
+  its document.
+
+In the first five, the ownership check gives the same outcome for someone else's document and for a
 non-existent one — outwards that is a `404` (US-R06), which is why there is no separate "check
-ownership" use case: it is part of each of them.
+ownership" use case: it is part of each of them. The sixth does not check ownership — it is given
+the owner — but it works inside that owner's scope like the rest, so a task naming the wrong owner
+finds no document.
 
 ---
 
 ## Stage 6. DB Schema
 
-Postgres 16 with the `vector` extension. Only documents and chunks are persistent: the rate-limit
-counters live in the process's memory (A-8), so does the JWKS cache, and source files are not stored
-(A-10).
+Postgres 16 with the `vector` extension. Documents, their chunks and their source files are
+persistent (A-19); the rate-limit counters live in the process's memory (A-8), so does the JWKS
+cache. There is no table of tasks: the queue holds them (A-18).
 
 ```sql
 CREATE EXTENSION IF NOT EXISTS vector;
 
--- A document: the unit of ownership and the unit of search. The source file is not
--- stored; mime_type remains as a marker of where the text came from.
+-- A document: the unit of ownership and the unit of search. mime_type and chunk_count
+-- describe the content a search serves; status, version, attempts and failure_* describe
+-- the last upload (§4.2). A failure with nothing to detail stores '{}' in failure_details,
+-- not NULL: NULL means "not failed".
 CREATE TABLE documents (
-    id            uuid        PRIMARY KEY,
-    owner_subject text        NOT NULL,
-    name          text        NOT NULL,
-    mime_type     text        NOT NULL,
-    chunk_count   integer     NOT NULL,
-    created_at    timestamptz NOT NULL,
-    updated_at    timestamptz NOT NULL,
-    CONSTRAINT documents_name_not_blank      CHECK (btrim(name) <> ''),
-    CONSTRAINT documents_chunk_count_positive CHECK (chunk_count >= 1),
-    CONSTRAINT documents_updated_not_before  CHECK (updated_at >= created_at)
+    id              uuid        PRIMARY KEY,
+    owner_subject   text        NOT NULL,
+    name            text        NOT NULL,
+    mime_type       text        NOT NULL,
+    chunk_count     integer     NOT NULL,
+    status          text        NOT NULL DEFAULT 'indexed',
+    version         integer     NOT NULL DEFAULT 1,
+    attempts        integer     NOT NULL DEFAULT 0,
+    failure_code    text,
+    failure_details jsonb,
+    created_at      timestamptz NOT NULL,
+    updated_at      timestamptz NOT NULL,
+    CONSTRAINT documents_name_not_blank          CHECK (btrim(name) <> ''),
+    CONSTRAINT documents_chunk_count_non_negative CHECK (chunk_count >= 0),
+    CONSTRAINT documents_status_known            CHECK (status IN ('pending', 'indexed', 'failed')),
+    CONSTRAINT documents_indexed_has_chunks      CHECK (status <> 'indexed' OR chunk_count >= 1),
+    CONSTRAINT documents_failure_iff_failed      CHECK ((status = 'failed') = (failure_code IS NOT NULL)
+                                                    AND (failure_code IS NULL) = (failure_details IS NULL)),
+    CONSTRAINT documents_version_positive        CHECK (version >= 1),
+    CONSTRAINT documents_attempts_non_negative   CHECK (attempts >= 0),
+    CONSTRAINT documents_updated_not_before      CHECK (updated_at >= created_at)
 );
 
 -- A chunk: a fragment of text and its vector. It lives only together with its
@@ -758,6 +923,18 @@ CREATE TABLE chunks (
     CONSTRAINT chunks_text_not_blank   CHECK (btrim(text) <> ''),
     CONSTRAINT chunks_page_positive    CHECK (page IS NULL OR page >= 1),
     CONSTRAINT chunks_document_idx_uniq UNIQUE (document_id, idx)
+);
+
+-- An uploaded file, one row per upload that is still of use: the upload whose content is
+-- served, and the one waiting to be indexed — at most two per document. A superseded or
+-- failed upload's row is deleted by the transaction that supersedes or fails it.
+CREATE TABLE document_sources (
+    document_id uuid    NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+    version     integer NOT NULL,
+    mime_type   text    NOT NULL,
+    content     bytea   NOT NULL,
+    CONSTRAINT document_sources_pkey PRIMARY KEY (document_id, version),
+    CONSTRAINT document_sources_version_positive CHECK (version >= 1)
 );
 
 CREATE INDEX idx_documents_owner_subject ON documents (owner_subject);
@@ -786,14 +963,32 @@ ALTER TABLE chunks FORCE ROW LEVEL SECURITY;
 CREATE POLICY owner_isolation ON chunks
     USING (document_id IN (SELECT id FROM documents))
     WITH CHECK (document_id IN (SELECT id FROM documents));
+
+-- document_sources is subordinate to documents in the same way and is isolated the same
+-- way. It holds a document whole, so it is the last table that could go without a policy.
+ALTER TABLE document_sources ENABLE ROW LEVEL SECURITY;
+ALTER TABLE document_sources FORCE ROW LEVEL SECURITY;
+CREATE POLICY owner_isolation ON document_sources
+    USING (document_id IN (SELECT id FROM documents))
+    WITH CHECK (document_id IN (SELECT id FROM documents));
 ```
+
+Every table is under row-level security, with no exemption. The worker is no exception either: a
+task carries the owner (§3.5), the worker scopes its transaction to that owner like a request does,
+and nothing in the service reads across owners.
 
 ### 6.1 The decisions behind the schema
 
 | Decision | Why |
 |---|---|
 | `owner_subject` is `text`, not `uuid` | a token's subject can be either a user (a uuid) or a service (a `client_id` string); coercing the latter to a uuid would mean lying about the type |
-| The source file is absent from the schema | A-10; when indexing moves to being asynchronous (E-1) either a `bytea` column or a reference to object storage will appear |
+| The source file is a table of its own, not a column of `documents` | a read of a document must not load megabytes; and during a replacement a document has two files — the served one and the waiting one — which one column cannot hold |
+| `document_sources` is keyed by `(document_id, version)` | the worker asks for the file of exactly the upload its task names, so a run can never index another upload's bytes, whatever else went wrong |
+| The file is a `bytea`, not an object in S3 | A-19: it is written in the transaction that accepts the upload and deleted by the cascade, so there are no orphans to collect, and it sits under the same isolation as the chunks. Object storage arrives with files the gateway cannot carry (E-4) |
+| The upload's state is columns of `documents`, not a table of uploads | there is one upload a caller can ask about — the last — and its state changes together with the document's content, under one row lock |
+| `status` is stored, although `version`, `chunk_count` and `failure_code` nearly determine it | a filter over documents by state must not need a rule; the constraints keep the stored value honest |
+| The new columns have defaults | a rollout applies migrations before the new containers start (Stage 12), and until then the previous release keeps inserting rows that do not name them; `indexed`, `1` and `0` are what such a row means |
+| There is no table of tasks and no outbox | A-18: the queue holds the tasks, and a task is published inside the transaction that accepts the upload |
 | `chunk_count` is denormalised | a document's metadata is read without a `COUNT(*)` over the chunks; consistency holds because both changes go in one transaction — this is accepted redundancy, not a cache |
 | There is no ANN index | A-7: `idx_chunks_document_id` narrows the selection down to one document's chunks, and the exact distance is computed within it. HNSW will arrive together with multi-document search (E-2) |
 | `idx_documents_owner_subject` | it is needed not by search (which goes by `document_id`) but by the ownership check and by a future listing of an owner's documents |
@@ -805,11 +1000,14 @@ CREATE POLICY owner_isolation ON chunks
 
 | Operation | What happens in the database |
 |---|---|
-| Creation | one transaction: `INSERT` of the document + a batch `INSERT` of the chunks |
-| Replacement | one transaction: `DELETE FROM chunks WHERE document_id = …` → a batch `INSERT` of the new ones → `UPDATE documents SET name, chunk_count, updated_at`. The previous version is visible to concurrent readers until the commit |
+| Creation | one transaction: `INSERT` of the document as `pending` with no chunks + `INSERT` of the file as version 1; the task is published before the commit |
+| Replacement | one transaction, the document locked: `DELETE` of the file of an upload still `pending` → `UPDATE documents SET version = version + 1, status = 'pending', attempts = 0, failure_* = NULL` (and `name` with `updated_at`, if a name was passed) → `INSERT` of the new file; the task is published before the commit. The chunks are not touched |
+| Indexing, the start | one transaction, the row locked: `UPDATE documents SET attempts = attempts + 1` + a read of the file by `(document_id, version)` |
+| Indexing, the end | one transaction, the row locked: `DELETE FROM chunks WHERE document_id = …` → `INSERT` of the new ones in batches → `UPDATE documents SET status = 'indexed', mime_type, chunk_count, updated_at` → `DELETE` of the document's other files. The previous content is visible to concurrent readers until the commit |
+| Indexing, a failure | one transaction, the row locked: `UPDATE documents SET status = 'failed', failure_*` + `DELETE` of that upload's file |
 | Search | one query: a filter by `document_id` + ordering by cosine distance + `LIMIT` top K; the similarity threshold cut-off is in the same query |
-| Metadata | one `documents` row, the chunks are not read |
-| Deletion | `DELETE FROM documents`, the chunks go away by cascade |
+| Metadata | one `documents` row; neither the chunks nor the files are read |
+| Deletion | `DELETE FROM documents`, the chunks and the files go away by cascade |
 
 Every schema change is a migration of each stack's tool, each in its stack's folder of
 `infrastructure/db/`: an Alembic revision under `sqlalchemy/migrations/versions/`, with file names
@@ -839,8 +1037,8 @@ when a stand is being set up.
 
 | Method and path | Purpose | Use case | Success |
 |---|---|---|---|
-| `POST /api/rag-documents/documents` | create a document | UC-R1 | `201` |
-| `PUT /api/rag-documents/documents/{id}` | replace the content | UC-R2 | `200` |
+| `POST /api/rag-documents/documents` | create a document | UC-R1 | `202` |
+| `PUT /api/rag-documents/documents/{id}` | replace the content | UC-R2 | `202` |
 | `POST /api/rag-documents/documents/{id}/search` | find fragments | UC-R3 | `200` |
 | `GET /api/rag-documents/documents/{id}` | metadata | UC-R4 | `200` |
 | `DELETE /api/rag-documents/documents/{id}` | delete | UC-R5 | `204` |
@@ -850,6 +1048,11 @@ Search is a `POST`, not a `GET`: the query text reaches up to `MAX_QUERY_LENGTH`
 neither in the URL nor in a proxy's logs. Replacement is a `PUT` against an existing identifier: the
 operation is idempotent in its result and preserves the `id` (A-6).
 
+Creation and replacement answer `202`, not `201` and `200`: the upload is accepted and stored, and
+its indexing has not happened yet (A-17). There is no route for an upload or a task of its own: the
+upload a caller can ask about is the document's last one, and `GET /documents/{id}` reports it.
+UC-R6 has no route — it is started by the queue.
+
 ### 7.2 Creating and replacing a document
 
 ```
@@ -858,12 +1061,14 @@ Content-Type: multipart/form-data
   file: <binary>          # required
   name: <string>          # required, 1…MAX_DOCUMENT_NAME_LENGTH
 
-201 Created
+202 Accepted
 {
   "document_id": "8f14e45f-ceea-467a-9f0a-1c2d3e4f5a6b",
   "name": "Apartment guidebook",
   "mime_type": "application/pdf",
-  "chunk_count": 128,
+  "chunk_count": 0,
+  "status": "pending",
+  "failure": null,
   "created_at": "2026-08-04T10:15:30Z",
   "updated_at": "2026-08-04T10:15:30Z"
 }
@@ -875,20 +1080,46 @@ Content-Type: multipart/form-data
   file: <binary>          # required
   name: <string>          # optional; when absent the previous name is kept
 
-200 OK
+202 Accepted
 {
   "document_id": "8f14e45f-ceea-467a-9f0a-1c2d3e4f5a6b",
   "name": "Apartment guidebook",
   "mime_type": "application/pdf",
-  "chunk_count": 96,
+  "chunk_count": 128,
+  "status": "pending",
+  "failure": null,
   "created_at": "2026-08-04T10:15:30Z",
-  "updated_at": "2026-08-04T11:02:11Z"
+  "updated_at": "2026-08-04T10:15:30Z"
 }
 ```
 
 Creation, replacement and reading return **the same document representation** — only the response
-code differs, plus the fact that on creation `created_at` equals `updated_at`. There are no separate
-truncated response forms: the caller does not have to remember which handle gives back which fields.
+code differs. There are no separate truncated response forms: the caller does not have to remember
+which handle gives back which fields.
+
+The representation says two things, and a caller must not read one as the other (US-R12):
+
+- `status` and `failure` are about the **last upload**. After a `202` the status is `pending`; the
+  caller reads the document again, no more often than `STATUS_POLL_INTERVAL`, until it is `indexed`
+  or `failed`.
+- `mime_type` and `chunk_count` are about the **content a search serves**. That is why the
+  replacement above still shows the previous upload's 128 chunks: they are what a search answers
+  from until the new upload is indexed. After a creation there is no such content yet, and
+  `chunk_count` is `0`.
+
+`name` belongs to neither: it is a label, and a replacement that passes one changes it at once.
+`updated_at` is the time of the last of two events — the served content was swapped, or the name
+changed. Accepting an upload is not one of them, which is why the replacement above, having passed
+no name, shows it unchanged.
+
+What a caller gives up for not waiting, stated rather than left to be found:
+
+- a replacement followed at once by a search answers from the previous content, and nothing in the
+  search's response says so — the document's `status` does;
+- a replacement whose indexing failed leaves a document that reads `failed` and is still searched
+  from its previous content;
+- a creation whose indexing failed leaves a document, not nothing: it reads `failed`, a search of it
+  answers `409`, and its owner replaces or deletes it.
 
 The owner is absent from the request body: it is taken from the token's `sub`. The MIME type is
 determined from the file's content rather than from the type the client declares; a mismatch is
@@ -911,9 +1142,14 @@ POST /api/rag-documents/documents/{id}/search
 
 The list is sorted by descending `score` and holds at most `SEARCH_TOP_K` elements.
 
-It comes back empty because of `SIMILARITY_THRESHOLD`, not because there are no chunks: a document
-always contains at least one (the `chunk_count ≥ 1` invariant), so a pure top-K would always return
-the nearest fragments, however irrelevant they were. The threshold cuts off everything below the bar,
+A document nothing of which was indexed is not searched at all: the answer is
+`409 DocumentNotReadyError` with its `status` in `details` — `pending` means "read the status and
+come back", `failed` means "replace it". An empty list would have said "nothing relevant here" about
+a document the service has not read.
+
+So the list comes back empty because of `SIMILARITY_THRESHOLD`, not because there are no chunks: a
+document that is searched always contains at least one, so a pure top-K would always return the
+nearest fragments, however irrelevant they were. The threshold cuts off everything below the bar,
 and for a question that has nothing to do with the document nothing stays above it. An empty list is
 a **"there is no relevant context" signal**, and it is a `200`, not an error: it lets the caller spend
 no paid generation and answer honestly "I don't know" instead of hallucinating on top of irrelevant
@@ -933,11 +1169,33 @@ GET /api/rag-documents/documents/{id}
   "document_id": "…",
   "name": "Apartment guidebook",
   "mime_type": "application/pdf",
-  "chunk_count": 128,
+  "chunk_count": 96,
+  "status": "indexed",
+  "failure": null,
   "created_at": "2026-08-04T10:15:30Z",
   "updated_at": "2026-08-04T11:02:11Z"
 }
 ```
+
+The same document, had its replacement been refused by the worker instead:
+
+```
+200 OK
+{
+  "document_id": "…",
+  "name": "Apartment guidebook",
+  "mime_type": "application/pdf",
+  "chunk_count": 128,
+  "status": "failed",
+  "failure": { "code": "TooManyChunksError", "details": { "limit": 5000, "actual": 7312 } },
+  "created_at": "2026-08-04T10:15:30Z",
+  "updated_at": "2026-08-04T10:15:30Z"
+}
+```
+
+`failure` is the refusal the request would have answered with, had it done the work itself: `code`
+is an identity from §7.6 and `details` has that identity's shape. It carries no `message`: the text
+is for a human reading a response by hand (§7.6), and a failure is read by a program that polls.
 
 ```
 DELETE /api/rag-documents/documents/{id}
@@ -967,15 +1225,31 @@ and only those — its **identity** and the **shape of its `details`**:
 | Identity (`code`) | HTTP | When | `details` | Retry? |
 |---|---|---|---|---|
 | `InvalidPayloadError` | 422 | an empty or overlong name, an empty or overlong query, a missing field | `field`, `limit` | no |
-| `DocumentParseError` | 422 | the file is corrupted or cannot be parsed | — | no |
 | `MalformedRequestError` | 422 | a missing `X-Request-ID` | — | no |
 | `UnsupportedMediaTypeError` | 415 | a MIME type outside `ALLOWED_MIME_TYPES` | `allowed` | no |
-| `UploadTooLargeError` | 413 | the file is larger than `MAX_UPLOAD_SIZE` — the check happens **before** parsing | `limit`, `actual` | no |
-| `ParsedTextTooLargeError` | 422 | the text after parsing is longer than `MAX_PARSED_TEXT_LENGTH` | `limit`, `actual` | no |
-| `EmptyDocumentError` | 422 | less than `MIN_EXTRACTED_TEXT_CHARS` was extracted | `min_chars` | no |
-| `TooManyChunksError` | 422 | there are more chunks than `MAX_CHUNKS_PER_DOCUMENT` | `limit`, `actual` | no |
+| `UploadTooLargeError` | 413 | the file is larger than `MAX_UPLOAD_SIZE` | `limit`, `actual` | no |
 | `NotFoundError` | 404 | the document does not exist or belongs to another subject | — | no |
+| `DocumentNotReadyError` | 409 | a search of a document nothing of which was indexed | `status` | after the status is `indexed`; never while it is `failed` |
+| `IndexingUnavailableError` | 503 | an upload while the task queue is unreachable; nothing was stored | — | yes |
 | `InternalError` | 500 | everything that is not in this table | — | yes, once |
+
+The second half of the contract does not travel as a response. An upload the request accepted can
+still be refused by the worker, and that refusal is read from the document's `failure` (§7.4). The
+rule is the same — an identity and the shape of its `details` — and so is the namespace: an
+identity means one thing whether it arrives in an error envelope or in `failure`.
+
+| Identity (`failure.code`) | When | `details` | What the owner does |
+|---|---|---|---|
+| `DocumentParseError` | the file is corrupted or cannot be parsed | — | replaces it with a sound file |
+| `EmptyDocumentError` | less than `MIN_EXTRACTED_TEXT_CHARS` was extracted | `min_chars` | replaces it; an image-only PDF has no text to index |
+| `ParsedTextTooLargeError` | the text after parsing is longer than `MAX_PARSED_TEXT_LENGTH` | `limit`, `actual` | splits the document |
+| `TooManyChunksError` | there are more chunks than `MAX_CHUNKS_PER_DOCUMENT` | `limit`, `actual` | splits the document |
+| `IndexingTimedOutError` | one run took longer than `INDEXING_TIME_LIMIT` | `limit_seconds` | splits the document; uploading the same file again will time out again |
+| `IndexingAttemptsExhaustedError` | the indexing started `MAX_INDEXING_ATTEMPTS` times and never finished — the worker kept being killed under it | `attempts` | uploads it again once; a second such failure is the service's to investigate |
+| `InternalError` | everything that is not in this table | — | uploads it again once |
+
+Neither table lists a storage failure of the worker, because a caller never sees one: the worker
+waits for the database and goes on (§8.7).
 
 Separately, there are the **platform responses**. They are produced by the shared edge, they are the
 same behind any service of the platform, and they are not part of this service's contract:
@@ -1035,6 +1309,8 @@ The contract is published by a machine, not by prose, as one document for both w
 `interface/fastapi/error_schemas.py` describes the service's own errors as Pydantic models (the
 platform ones arrive ready-made from `holahost_fastapi.error_schemas`), the FastAPI routes declare
 them in `responses`, and it all goes into `docs/openapi.json`, which CI diffs (`make openapi-check`).
+The failures of an upload are published the same way, as the variants of the document
+representation's `failure` field, so a failure identity renamed in the code fails the same check.
 Two declarations of one contract are a conscious price of layering (the application layer must not
 depend on serialization), and `tests/unit/interface/fastapi/test_error_schemas.py` catches them
 diverging. The Django stack generates nothing: it is held to the same document by the parity suite
@@ -1060,6 +1336,11 @@ is not an error of the service, whatever it may be: an unaccounted-for subclass 
 get a `500 InternalError` with an empty body; the reason goes to the log. That is how the dictionary
 stays closed even though Python's space of exceptions is open. A subclass of a published error answers
 with the **ancestor's** identity rather than its own: its own is not in the schema.
+
+The failures of an upload are closed the same way, by a list of their own in the application layer,
+next to the errors: the refusals the pipeline may raise. The worker records one of those, or one of
+the two it raises itself (`IndexingTimedOutError`, `IndexingAttemptsExhaustedError`), or — for
+anything else it catches — `InternalError`, with the reason going to the log.
 
 `InvalidPayloadError` is a `422`, not a `400`: per RFC 9110 §15.5.1 a `400` covers damaged request
 syntax or framing, while per RFC 4918 §11.2 (where `422` comes from) that code denotes a
@@ -1152,22 +1433,74 @@ class DocumentsRepo(Protocol):
     def get(self, document_id: DocumentId, *, lock: bool = False) -> Document | None: ...
     def update(self, document: Document) -> None: ...
     def delete(self, document_id: DocumentId) -> None: ...
-    # add(): document.chunks is mandatory (not None) — Document is an aggregate over Chunk
-    #        (§4.3), there is no separate port for chunks, and a document and its chunks are
-    #        written by one call.
-    # update(): document.chunks is None — the chunks do not change (a rename, say);
-    #           list[Chunk] — they are replaced wholesale.
+    # add(): a new document has no chunks — it is created pending (§4.2) — so add() writes
+    #        the document's row alone. It also holds the new document, by its identifier, until
+    #        the end of the transaction (see "lock" below).
+    # update(): document.chunks is None — the chunks do not change (a rename, a new upload,
+    #           a counted attempt, a failure); list[Chunk] — they are replaced wholesale (an
+    #           upload indexed). Document is an aggregate over Chunk (§4.3): there is no
+    #           separate port for chunks, and a document and its chunks are written by one
+    #           call. The chunks are inserted in batches (§3.7), inside that call.
     # get(): the returned Document.chunks is always None — an ordinary read does not need the
     #        chunks' content, only chunk_count.
     # raises: StorageUnavailableError, ConcurrentUpdateError, IntegrityError,
     #         NotFoundError (update/delete: 0 rows affected — RLS makes a non-existent and
     #         someone else's document indistinguishable at the database level, exactly as in
     #         US-R06/A-13)
-    # lock: `lock=True` holds the document's row until the end of the transaction. Mandatory for
-    #       replacement and deletion: without it two concurrent replacements would mix the chunk
-    #       sets — each would delete only what it sees in its own snapshot and then append its
-    #       own. Not needed for reading and search: the transaction itself provides snapshot
-    #       consistency.
+    # lock: `lock=True` holds the document until the end of the transaction. Mandatory for
+    #       every write to an existing document — a new upload, each of the worker's writes,
+    #       deletion: the lock is what orders them, and what lets a write check the upload's
+    #       version and act on what it saw. Without it two writers would each decide on a
+    #       state the other is changing. Not needed for reading and search: the transaction
+    #       itself provides snapshot consistency.
+    #       The lock is on the document's **identifier**, not only on its row, and add() takes
+    #       it too. The requirement behind that: get(lock=True) must wait for a transaction
+    #       that is still *creating* the document, whose row nobody else can see yet. That is
+    #       what lets the worker read `None` as "there is no such document" and not as "not
+    #       yet" (§8.6) — a task is published before the transaction that queued it commits,
+    #       and can be picked up first. A lock on the row alone cannot give this: there is no
+    #       row to wait on.
+
+class SourceFile:
+    """An uploaded file as it was received: its format and its bytes."""
+    mime_type: MimeType
+    content: bytes
+
+class DocumentSources(Protocol):
+    # The files of a document's uploads (§6): at most two rows per document. Knows no owner,
+    # like DocumentsRepo: every call is made in a transaction the use case has scoped.
+    def put(self, document_id: DocumentId, version: int, source: SourceFile) -> None: ...
+    def get(self, document_id: DocumentId, version: int) -> SourceFile | None: ...
+    def delete(self, document_id: DocumentId, version: int) -> None: ...
+    def delete_others(self, document_id: DocumentId, version: int) -> None: ...
+    # get(): None for an upload that is pending is a defect — its file is written by the
+    #        transaction that made it pending — and the use case lets it fail the run (§8.7).
+    # delete(), delete_others(): the caller asks for an end state — "that file is gone", "only
+    #        this one is left" — so finding nothing to delete is not a refusal, and a retried
+    #        transaction reaches the same state.
+    # raises: StorageUnavailableError, ConcurrentUpdateError, IntegrityError
+    # lock: none of its own — the rows are ordered by the document's lock, which the caller
+    #       already holds: from DocumentsRepo.get(lock=True), or from add() for a new document.
+
+class IndexingQueue(Protocol):
+    def enqueue(self, document_id: DocumentId, version: int, owner: OwnerSubject) -> None: ...
+    # Queues the indexing of one upload. It returns only once the broker has confirmed that
+    # it holds the task durably, in the queue the worker reads: a return is a promise that
+    # the upload will reach the worker. A broker that accepted the message and had no queue
+    # to put it in has not kept that promise, and is a refusal like any other.
+    # Called inside the transaction that makes the upload pending, after its writes and before
+    # its commit (A-18). A refusal here rolls the upload back; a commit that fails after it
+    # leaves a task for an upload that does not exist, which the worker drops (§8.6).
+    # The task carries exactly these three values. The request's X-Request-ID travels with it
+    # as a header, put there by the adapter, which is built per request — the use case does
+    # not see it.
+    # raises: IndexingUnavailableError — the broker is unreachable, or did not confirm within
+    #         INDEXING_PUBLISH_TIMEOUT. An application error, in the contract as a 503 (§7.6);
+    #         the use case does not translate it.
+    # concurrency: safe to call from the pool's threads at once (A-9); how — a connection per
+    #              call from a pool, or one guarded by a lock — is the adapter's business. It
+    #              takes no database lock, but it runs while its caller holds the document's:
+    #              the timeout is what bounds for how long.
 
 class SimilarityScore:
     """The cosine similarity of two L2-normalized vectors, in the range [-1, 1]. A value bound
@@ -1231,8 +1564,10 @@ is re-exported in `application/ports/uow.py`. Methods that work with shared stat
 concurrency contract — it is part of the business requirement (the atomicity of replacement, A-6),
 not a detail of the database implementation.
 
-`FileParser` and `EmbeddingModel` do not take part in the transaction — they are called before it is
-opened, so that seconds of CPU do not hold a connection and locks.
+`FileParser` and `EmbeddingModel` do not take part in a transaction — the worker calls them between
+its two (§8.6), so that minutes of CPU do not hold a connection and the document's lock. The one
+call that is not storage and still runs inside a transaction is `IndexingQueue.enqueue`, and it is
+there on purpose: published before the commit, a task cannot be lost between the two (A-18).
 
 Every `DocumentsRepo`/`VectorSearch` call — an unlocked read and a search included — is obliged to go
 inside an explicit `with uow:`; no method has a "lightweight" path without a transaction.
@@ -1267,8 +1602,8 @@ Then comes the outline, the same for every route except `GET /api/rag-documents/
 2. `holahost_auth.middleware.authenticate(request) -> TokenContext` — validation of the signature and
    the claims; `401` on failure. `TokenContext = (subject, client_id, roles, act)`.
 3. `RateLimiter.check(client_id=…, subject=…, bucket=…, is_service=…)` — `429 + Retry-After` when
-   exceeded; the bucket is `"ingest"` for create/replace and `"read"` for search/get/delete — a split
-   by operation, not by HTTP method (`POST /{id}/search` is `"read"`). The ceiling is set by the pair
+   exceeded; the bucket is `"ingest"` for create/replace, `"status"` for get and `"read"` for
+   search/delete — a split by operation, not by HTTP method (`POST /{id}/search` is `"read"`). The ceiling is set by the pair
    `(bucket, is_service)`: a service token has one counter for the whole integration, an exchanged one
    has a counter per user.
 4. The serving stack's request schema — a Pydantic model in `interface/fastapi/schemas`, or a DRF
@@ -1283,24 +1618,22 @@ Then comes the outline, the same for every route except `GET /api/rag-documents/
 
 `CreateDocumentUseCase.execute(cmd: CreateDocumentCmd) -> DocumentView`
 `CreateDocumentCmd = (owner: str, name: str, content: bytes, mime_type: str)`
-`DocumentView = (document_id, name, mime_type, chunk_count, created_at, updated_at)` — the single
-document representation, shared by creation, replacement and reading; primitives only.
+`DocumentView = (document_id, name, mime_type, chunk_count, status, failure, created_at, updated_at)`
+— the single document representation, shared by creation, replacement and reading; primitives only,
+`failure` being `(code, details)` or nothing.
 
 | # | Module and call | What happens |
 |---|---|---|
 | 1.1 | `domain.value_objects.MimeType(cmd.mime_type)` | the MIME type is determined from the content and checked against the whitelist; otherwise `UnsupportedMediaTypeError` |
 | 1.2 | `domain.value_objects.DocumentName(cmd.name)` | length and non-emptiness; otherwise `InvalidPayloadError` |
-| 1.3 | the `len(cmd.content) <= MAX_UPLOAD_SIZE` check | otherwise `UploadTooLargeError` (413, checked before parsing) |
-| 1.4 | `FileParser.parse(cmd.content, mime) -> list[TextFragment]` | text with page provenance, all in memory; the parser raises `UnsupportedMediaTypeError`/`DocumentParseError` itself, and the use case does not translate them |
-| 1.5 | the check of the total length and of `MIN_EXTRACTED_TEXT_CHARS` | otherwise `EmptyDocumentError` / `ParsedTextTooLargeError` (422, checked after parsing) |
-| 1.6 | `TextChunker.split(fragments) -> list[TextFragment]` | the window and the overlap by the model's tokenizer |
-| 1.7 | the `len(fragments) <= MAX_CHUNKS_PER_DOCUMENT` check | otherwise `TooManyChunksError` |
-| 1.8 | `EmbeddingModel.embed_texts([f.text for f in fragments]) -> list[Embedding]` | the most expensive step, outside the transaction |
-| 1.9 | `DocumentId.new() -> document_id` | the id is needed up front — the chunks need it before a `Document` can be created (the next step requires a ready list of chunks) |
-| 1.10 | `Chunk.create(document_id, index, fragment, embedding) -> Chunk` for each | `index` is the position in the fragment list |
-| 1.11 | `Document.create(document_id, owner, name, mime, chunks) -> Document` | the entity's invariants — including "every chunk.document_id == document_id" — are checked right here |
-| 1.12 | `with UnitOfWork(): owner_scope.bind(owner); documents_repo.add(document)` | one transaction, one call — `document.chunks` are written together with the document itself; an error means a rollback and the document does not exist |
-| 1.13 | `DocumentView.of(document)` | |
+| 1.3 | the `len(cmd.content) <= MAX_UPLOAD_SIZE` check | otherwise `UploadTooLargeError` (413) |
+| 1.4 | `Document.create(DocumentId.new(), owner, name, mime) -> Document` | a new document: `pending`, version 1, no chunks, no attempts |
+| 1.5 | `with UnitOfWork(): owner_scope.bind(owner); documents_repo.add(document); document_sources.put(document.id, document.version, SourceFile(mime, cmd.content))` | one transaction: the document's row and its file |
+| 1.6 | in the same transaction, last: `indexing_queue.enqueue(document.id, document.version, owner)` | after the writes, so that a task is not published for writes that then fail on their own; `IndexingUnavailableError` → a rollback, and nothing is stored |
+| 1.7 | `DocumentView.of(document)` | the transaction has committed: the upload is stored and its task is in the queue |
+
+The content is not opened here. Whether the file can be parsed at all is the worker's to find out
+(§8.6), and a caller learns it from the document's `failure`.
 
 ### 8.3 UC-R2 "Replace a document"
 
@@ -1308,12 +1641,20 @@ document representation, shared by creation, replacement and reading; primitives
 
 | # | Module and call | What happens |
 |---|---|---|
-| 2.1 | `with UnitOfWork(): owner_scope.bind(owner); documents_repo.get(document_id)` — without a lock | `None` → `NotFoundError` (someone else's and non-existent are indistinguishable). A cheap check before the pipeline, so that the embedding is not computed for nothing |
-| 2.2–2.7 | steps 1.1, 1.3–1.8, then `Chunk.create(document_id, ...)` for each (`document_id` already exists — the document does) | the same pipeline up to the point the transaction opens |
-| 2.8 | `document.rename(new_name)` / `document.replace_content(mime_type, new_chunks)` | an update of the entity's mutable fields; `replace_content` replaces the whole set of chunks and checks their invariants the same way `Document.create` does |
-| 2.9 | `with UnitOfWork(): owner_scope.bind(owner); documents_repo.get(document_id, lock=True)` | a second transaction, so the owner is bound again — and once more on each retry of it. The lock is taken **after** the pipeline, so the transaction is short (A-6). The repeated check is mandatory: the document could have been deleted or replaced while the embeddings were being computed; `None` → `NotFoundError` |
-| 2.10 | in the same transaction: `documents_repo.update(document)` | one call — `document.chunks` (set at step 2.8) replace the old chunks wholesale inside that same method; a second concurrent replacement waits on the lock and then works with the new state; a concurrent search sees the previous version until the commit |
-| 2.11 | `DocumentView.of(document)` | the `document_id` is unchanged |
+| 2.1 | steps 1.1–1.3, the name only if one was passed | before any transaction: an upload the request refuses must not take the row lock |
+| 2.2 | `with UnitOfWork(): owner_scope.bind(owner); documents_repo.get(document_id, lock=True)` | `None` → `NotFoundError` (someone else's and non-existent are indistinguishable). The lock is taken at once: there is no pipeline left to keep out of the transaction, and it is short |
+| 2.3 | if `document.status` is `pending`: `document_sources.delete(document_id, document.version)` | the file of the upload being superseded. Its task, queued or already running, will find a newer version and do nothing (§8.6) |
+| 2.4 | `document.submit(new_name)` | the next upload: `version + 1`, `pending`, no attempts, no failure; the name if one was passed. The served content — the chunks, `mime_type`, `chunk_count` — is not touched |
+| 2.5 | `documents_repo.update(document)`; `document_sources.put(document_id, document.version, SourceFile(mime, cmd.content))` | `document.chunks` is `None`: the chunks stay |
+| 2.6 | in the same transaction, last: `indexing_queue.enqueue(document_id, document.version, owner)` | as step 1.6 |
+| 2.7 | `DocumentView.of(document)` | the `document_id` is unchanged |
+
+The transaction is retried on `ConcurrentUpdateError` (§8.7). A retry that follows a publish
+publishes the same task again; the worker runs one of the two and drops the other.
+
+A-6's atomicity no longer rests on this transaction being short. It rests on the version: the
+chunks are swapped by one transaction of the worker, which first checks that the upload it indexed
+is still the document's last (§8.6).
 
 ### 8.4 UC-R3 "Search for fragments"
 
@@ -1321,7 +1662,7 @@ document representation, shared by creation, replacement and reading; primitives
 
 | # | Module and call | What happens |
 |---|---|---|
-| 3.1 | `owner_scope.bind(owner)`; `documents_repo.get(document_id)` | `None` → `NotFoundError` |
+| 3.1 | `owner_scope.bind(owner)`; `documents_repo.get(document_id)` | `None` → `NotFoundError`; `document.chunk_count == 0` → `DocumentNotReadyError` carrying `document.status` — nothing of this document was indexed yet. The status itself is not what decides: a document that is `pending` or `failed` after a replacement still has content, and is searched |
 | 3.2 | validation of `cmd.query`'s length | otherwise `InvalidPayloadError` |
 | 3.3 | `EmbeddingModel.embed_query(cmd.query) -> Embedding` | the same model as on ingest |
 | 3.4 | `vector_search.top_k(document_id, vector, SEARCH_TOP_K, SIMILARITY_THRESHOLD) -> list[SearchHit]` | one SQL query, with the document filter and the threshold inside it; in the transaction of step 3.1, under the owner bound there |
@@ -1339,31 +1680,108 @@ DTOs for uniformity with the Cmd pattern of UC-R1–UC-R3, not because there are
 parameters here.
 
 There is no pipeline here, so the lock is taken straight away and the transaction is short anyway.
-The chunks go away by cascade at the database level (`ON DELETE CASCADE`, §6) — there is no separate
-call for them, `Document` is its own aggregate (§4.3). A concurrent replacement waits on the same
-lock: it either makes it before the deletion or gets a `NotFoundError` on its repeated check.
+The chunks and the files go away by cascade at the database level (`ON DELETE CASCADE`, §6) — there
+is no separate call for them, `Document` is its own aggregate (§4.3). A concurrent replacement waits
+on the same lock: it either makes it before the deletion or gets a `NotFoundError`. Deletion does
+not reach into the queue: a task of the deleted document stays there, and when the worker takes it
+up it finds no document and drops it (§8.6).
 
-### 8.6 Handling the declared exceptions
+### 8.6 UC-R6 "Index a document"
+
+`IndexDocumentUseCase.execute(cmd: IndexDocumentCmd) -> IndexingResult`
+`IndexDocumentCmd = (document_id: str, version: int, owner: str)` — a task's three values.
+`IndexingResult = (outcome, chunk_count, failure)` — `outcome` is `indexed`, `failed` or `skipped`;
+it is what the task reports (§8.8), and nothing reads it back.
+
+Every write of the worker is preceded by one and the same check, made under the document's lock:
+**is this upload still the document's last, and still `pending`?** Below it is "the check". Whatever
+it finds instead — no document, another version, another status — the answer is the same: `skipped`,
+and the run writes nothing.
+
+| # | Module and call | What happens |
+|---|---|---|
+| 6.1 | `with UnitOfWork(): owner_scope.bind(owner); documents_repo.get(document_id, lock=True)` | the check. The lock waits out a request that is still writing this document, one that is creating it included (§8.0), so what is read here is final. No document → the request that queued the task was rolled back, or the document was deleted since. A version **behind** the task's → a replacement that was rolled back after it had published. A version **ahead**, or a status other than `pending` → the upload was superseded, or this task is a repeat of one that finished. All of them → `skipped` |
+| 6.2 | in the same transaction: `document.attempts >= MAX_INDEXING_ATTEMPTS` → step 6.9 right here, with `IndexingAttemptsExhaustedError` | the indexing of this upload kept starting and never finished |
+| 6.3 | in the same transaction: `document.start_attempt()`; `documents_repo.update(document)`; `document_sources.get(document_id, version) -> SourceFile` | the attempt is committed **before** the work starts, so a run that is killed mid-work has been counted. The run's clock starts here |
+| 6.4 | `FileParser.parse(source.content, source.mime_type) -> list[TextFragment]` | outside any transaction, like every step up to 6.8; text with page provenance, all in memory; the parser raises `DocumentParseError` itself |
+| 6.5 | the check of the total length and of `MIN_EXTRACTED_TEXT_CHARS` | otherwise `EmptyDocumentError` / `ParsedTextTooLargeError` |
+| 6.6 | `TextChunker.split(fragments) -> list[TextFragment]`; the `len(fragments) <= MAX_CHUNKS_PER_DOCUMENT` check | the window and the overlap by the model's tokenizer; otherwise `TooManyChunksError` — refused here, before anything is embedded |
+| 6.7 | `EmbeddingModel.embed_texts(...)` a batch at a time (§3.7); `Chunk.create(document_id, index, fragment, embedding)` for each | the most expensive step |
+| — | after each of steps 6.4–6.6 and after each batch of 6.7: has the run taken longer than `INDEXING_TIME_LIMIT`? | → step 6.9 with `IndexingTimedOutError`. The run asks its own clock; nothing interrupts it from outside |
+| 6.8 | `with UnitOfWork(): owner_scope.bind(owner); documents_repo.get(document_id, lock=True)`; the check; `document.complete(source.mime_type, chunks)`; `documents_repo.update(document)`; `document_sources.delete_others(document_id, version)` | a second transaction, so the owner is bound again. The check failing here — a newer upload arrived, or the document was deleted, while the vectors were being computed — is `skipped`, and the vectors are thrown away. Otherwise one call replaces the old chunks wholesale, the upload becomes `indexed`, and its file is the only one left. A concurrent search sees the previous content until the commit |
+| 6.9 | a failure — a refusal of steps 6.4–6.6, the time limit, the attempt cap: `with UnitOfWork(): owner_scope.bind(owner); documents_repo.get(document_id, lock=True)`; the check; `document.fail(IndexingFailure(code, details))`; `documents_repo.update(document)`; `document_sources.delete(document_id, version)` | the upload becomes `failed` with the failure's identity and `details`; its file is deleted — it will not be indexed again; the served content, if there is any, is untouched |
+
+`FailIndexingUseCase.execute(cmd: FailIndexingCmd) -> None` is step 6.9 alone, for the one failure
+the use case cannot record about itself: a run that ended in something nobody foresaw.
+`FailIndexingCmd = (document_id, version, owner, code, details)`; the task calls it with
+`InternalError` (§8.7).
+
+Why the check and not a lock held throughout: the work between the two transactions takes minutes,
+and holding the document for that long would block every replacement and deletion of it. The
+version makes that unnecessary — each transaction re-reads the row and acts only on what is still
+true.
+
+Why the same check on the failure path: without it a first upload that fails late would mark a
+second, newer upload `failed` and delete its file.
+
+Why the run asks its own clock instead of being interrupted: an exception injected from outside
+lands wherever the run happens to be — inside a commit, or inside an adapter that wraps whatever
+it catches into its own error, as the embedder's does — and a time-out there would be recorded as a
+defect. A check between steps can only happen at a point the use case chose. What it cannot bound
+is one call that never returns; that is what the hard limit is for (§8.7).
+
+Why "no document" is an answer and not a "not yet": a task is published before the request that
+queued it commits (A-18), so the worker can hold the task before the document exists for it. A
+pause and a second look would be a guess at how long a commit takes, and a wrong guess drops the
+task of an upload that then commits — the one state this design exists to exclude. The document's
+lock removes the guess: the request holds it until it ends, and the worker's first read waits for
+it.
+
+### 8.7 Handling the declared exceptions
+
+A request and a task handle the same exception differently, because they can do different things
+about it: a request can only answer, and a task can wait. First, in a request:
 
 | Port exception | Who handles it | How |
 |---|---|---|
-| `UnsupportedMediaTypeError`, `DocumentParseError` | `FileParser.parse` raises them directly | the use case neither translates nor intercepts them — both are already `ApplicationError` types (§8.0); outwards they are a `415` or a `422` through the handler's type-based dispatch (R-22) |
-| `EmbeddingFailedError` | **nobody along the way** — a deliberate pass-through | outwards a `500 InternalError`; a model failure is not recoverable by a retry within the request and must not be masked |
-| `ConcurrentUpdateError` | the use case | the replacement or deletion transaction is retried whole, but **no more than twice** — a concurrent replacement of the same document does happen and is obliged to complete rather than give back a `500`. The pipeline is not recomputed: the vectors are already there |
+| `UnsupportedMediaTypeError` | the use case raises it at step 1.1 | outwards a `415` through the handler's type-based dispatch (R-22) |
+| `IndexingUnavailableError` | `IndexingQueue.enqueue` raises it directly | the use case neither translates nor intercepts it — it is already an `ApplicationError` type (§8.0); it leaves the `with`, which rolls the upload back; outwards a `503` |
+| `EmbeddingFailedError` (a search) | **nobody along the way** — a deliberate pass-through | outwards a `500 InternalError`; a model failure is not recoverable by a retry within the request and must not be masked |
+| `ConcurrentUpdateError` | the use case | the replacement or deletion transaction is retried whole, but **no more than twice** — a concurrent write to the same document does happen and is obliged to complete rather than give back a `500` |
 | `StorageUnavailableError` | a deliberate pass-through up to the handler | outwards a `500 InternalError`; a retry within the request is pointless |
 | `IntegrityError` | a deliberate pass-through up to the handler | outwards a `500 InternalError`; this is a defect — the entities' invariants or the lock should have removed the conflict earlier |
 | `RateLimitExceededError` | the middleware, before the use case | `429` + `Retry-After` from the exception itself |
-| `NotFoundError` (application, not a port) | the handler | `404` |
+| `NotFoundError`, `DocumentNotReadyError` (application, not a port) | the handler | `404`, `409` |
 | `DomainValidationError` with a `field` set (a VO/entity, an invariant broken by the caller's data) | the use case, at the very construction that can raise it | translates it into its own error from §7.6 (`InvalidPayloadError`, `UnsupportedMediaTypeError`), taking `field` from the exception (US-R01) |
-| `ChunkCountExceededError` (a subclass, more chunks than `MAX_CHUNKS_PER_DOCUMENT`) | the use case | translates it into `TooManyChunksError` — outwards a `422 TooManyChunksError` |
 | `DomainValidationError` without a `field` (VO invariants, `TextFragment`/`SimilarityScore` included — the application layer, §4.1) | a deliberate pass-through up to the handler | outwards a `500 InternalError`, the reason going to the log only; this is an internal defect, caused by nothing in the request, and there is nothing to translate it into a `4xx` with |
+
+Then, in a task (§8.6). "The task" below is the function in `interface/tasks/` that calls the use
+case; it is to a run what the handler is to a request.
+
+| What happened | Who handles it | How |
+|---|---|---|
+| `DocumentParseError` (`FileParser.parse` raises it directly), `EmptyDocumentError`, `ParsedTextTooLargeError`, `TooManyChunksError` (step 6.6) | the use case, step 6.9 | recorded as the upload's `failure`, identity and `details` as they are; nothing is tried again — the same file gives the same refusal |
+| `ChunkCountExceededError` from `Document.complete` at step 6.8 (a subclass of `DomainValidationError`) | the use case | a backstop: step 6.6 has already refused a document with too many chunks, before the embedding. If the entity refuses one all the same, the use case translates it into `TooManyChunksError` and records it through step 6.9 — rather than let the one invariant that is the owner's to fix be reported as a defect |
+| the run's own time limit (the check after each step) | the use case, step 6.9 | recorded as `IndexingTimedOutError` |
+| `StorageUnavailableError`, `ConcurrentUpdateError` — in any of the worker's transactions | the use case | the transaction is tried again **inside the run**, after the pause of §3.7, **without a count limit** and without recomputing anything: the vectors are kept. Nothing is recorded — there is nowhere to record it — and the task stays with the worker, unacknowledged, the whole time. Indexing proceeds by itself when the database is back. If the failure is this upload's own — a write that never fits the timeout — the hard limit ends the run and `MAX_INDEXING_ATTEMPTS` ends the upload |
+| `EmbeddingFailedError`, `IntegrityError`, an `UnsupportedMediaTypeError` from the parser (the request accepted this type, so here it is a defect), any other `DomainValidationError`, anything nobody foresaw | the task | `FailIndexingUseCase` with `InternalError`, the type and the reason going to the log only. The run is not repeated: a defect repeats, and the owner can upload again |
+| the process was killed — out of memory, `INDEXING_HARD_TIME_LIMIT`, a rollout | nobody: no code runs | the broker still holds the task, unacknowledged, and delivers it again, however many times that takes — its own limit on redeliveries is switched off (A-20). The next run finds the attempt counted (step 6.3) |
+
+Waiting inside the run blocks the worker's one process, and that is acceptable for exactly one
+reason: the only thing waited for is the database, and no other task could do anything without it
+either. Celery's own retry is not used for it — it would hand the task back to the broker and
+could lose it on the way (A-20).
+
+Nothing leaves the task as an exception. Celery would log what escaped — a traceback and the
+message, in a format of its own, past the log allowlist (US-R11) — so the task turns every outcome
+into an `op_completed` line (§8.8) instead, and Celery's own loggers are quietened.
 
 What tells the client half from the internal one is `field`; the absence of a separate type for an
 internal defect is deliberate — the calling code does not react to it in any way, it simply flies
 upwards. `ChunkCountExceededError`, on the other hand, is a type, and by exactly the same rule:
-`Document.create` raises `DomainValidationError` on three invariants, of which only one is the
-client's, and the use case is obliged to pick out precisely that one while letting the other two
-through into a `500`. A choice made by string (`field == "chunk_count"`) is invisible to the type
+`Document.complete` raises `DomainValidationError` on several invariants, of which only one is the
+client's, and the use case is obliged to pick out precisely that one while letting the others
+through as a defect. A choice made by string (`field == "chunk_count"`) is invisible to the type
 checker and quietly stops matching when the field is renamed — from that moment on an internal defect
 starts being returned as the caller's error. Where a `try` wraps a single construction that can only
 fail in its own way (`DocumentName`, `MimeType`) there is nothing to choose between — there the base
@@ -1374,43 +1792,69 @@ there is no decorator on top of every use case: it would be implicit in both dir
 forget on a new use case, and, since `DomainValidationError` is itself a `ValueError`, it would
 swallow the client half too, returning a `500` where §7.6 requires a `422`).
 
-### 8.7 The operation-completed event
+### 8.8 The operation-completed event
 
 A metric is a structured log event; aggregation is set on the log-collection side (Stage 11). The
 event's name, the core of its fields (`request_id`, `client_id`, `sub`, `route`, `outcome`,
 `duration_ms`, `error_reason`) and the levels are a **platform contract** — see the framework
-specification, "The operation-completed event contract". Here there is only what this service adds on
+specification, "The operation-completion event contract". Here there is only what this service adds on
 top of the core; the metrics themselves, technical and product alike, are gathered in the "Metrics"
 section after the backlog.
 
 ```
 op_completed { <the platform core>,
                document_id?,
-               stage_ms: { parse, chunk, embed, persist }?,   # ingest only
-               chunk_count?,                                  # ingest only
+               version?, attempt?,                            # a task run only
+               stage_ms: { parse, chunk, embed, persist }?,   # a task run only
+               chunk_count?,                                  # a task run only
                hits?, top_score? }                            # search only
 ```
 
 The service's own fields are declared as a list in `config/logging.py` — they are `document_id`,
-`chunk_count`, `hits`, `top_score`, `stage_ms`; that is also where they are passed into
-`configure_logging`. The core comes from `holahost-observability` and is not repeated here; refusals
-before routing are written by `holahost_http.log_rejection`, so even a request that never reached a
-handler has an event.
+`version`, `attempt`, `chunk_count`, `hits`, `top_score`, `stage_ms`; that is also where they are
+passed into `configure_logging`. The core comes from `holahost-observability` and is not repeated
+here; refusals before routing are written by `holahost_http.log_rejection`, so even a request that
+never reached a handler has an event.
 
-**`route` arrives in two different formats, and that is a load-bearing fact for every filter.** On
-success the router writes the *template* without the prefix — `POST /documents`,
+**An upload writes two kinds of line, and they answer different questions.** The request writes one
+— `POST /documents` or `PUT /documents/{id}` — which says the upload was *accepted*, and how long
+that took. Each run of the worker writes one with `route: "TASK index_document"`, which says what
+*became* of it: the stages, the chunk count, the outcome. The task's line carries the `request_id`
+of the request that queued it and the owner as `sub`, so one identifier finds both; it has no
+`client_id`, which is the accepting line's to tell (the framework specification, "The
+operation-completion event contract").
+
+**`route` arrives in three different formats, and that is a load-bearing fact for every filter.** On
+a request's success the router writes the *template* without the prefix — `POST /documents`,
 `PUT /documents/{id}`, `POST /documents/{id}/search`, `GET /documents/{id}`,
 `DELETE /documents/{id}`. On a refusal the platform's handler writes `f"{method} {request.url.path}"`
 — the **resolved** path, with the `/api/rag-documents` prefix and the real `document_id`. The prefix
 never appears on the successful path, so its presence alone reliably separates a refusal from a
-success without reading `outcome`.
+success without reading `outcome`. A task's line is `TASK index_document` whatever its outcome — it
+has no path to resolve — so for tasks the outcome is read from `outcome`.
 
 `outcome` is either `success`, or an error's identity (the class name), or a bare numeric status. The
 identities have no common prefix, so "all 4xx" cannot be expressed by a single filter — the refusal
 share is computed through the `route` format, and specific refusals are enumerated by name.
 
+A task's `outcome` takes the same kind of value and one more:
+
+| `outcome` of a task's line | Meaning | Level |
+|---|---|---|
+| `success` | the upload was indexed | `INFO` |
+| `skipped` | there was nothing to do: the upload was superseded, already finished, or its document is gone | `INFO` |
+| a refusal of the file — `DocumentParseError`, `EmptyDocumentError`, `ParsedTextTooLargeError`, `TooManyChunksError` — or `IndexingTimedOutError` | the upload ended `failed`, for a reason that is the file's | `WARNING` |
+| `IndexingAttemptsExhaustedError`, `InternalError` | the upload ended `failed`, for a reason that is the service's | `ERROR` |
+
+A storage failure is not an outcome: the run waits it out and ends in one of the rows above (§8.7).
+A run that is killed writes no line: there is no code left to write it. That is why the number of
+attempts is a field — the next run's line says `attempt: 2` — and why a worker that died for good,
+or one waiting for a database that does not come back, is caught by the absence of lines, not by a
+line (Metrics).
+
 Separately, a `startup_completed` event is written at start-up with the embedding model's load time
-and the migrations' result — it explains readiness failures after a rollout.
+and the migrations' result — it explains readiness failures after a rollout. The worker writes its
+own when its process is ready to take tasks.
 
 Document content, query text and tokens do not get into the events (US-R11).
 
@@ -1426,12 +1870,14 @@ deviations and additions are here.
 | Resource | Difference |
 |---|---|
 | **The database container** in the service's compose | the image is `pgvector/pgvector:pg16` rather than plain Postgres: the schema (§6) needs the `vector` extension, which is created by the first migration |
-| **The `model-cache` volume** — added on top of the default | mounted into the application's container; without it the library downloads the embedding model anew for every rebuilt image, and on staging/prod that lengthens the first response after a rollout (the load time is visible in `startup_completed`, §8.7) |
-| **Secrets in SM** (`infra/envs/<env>`) | the set of secrets is in §3.8, the "Secrets (staging / prod)" row; it is not duplicated here. The service has no external providers, so no keys to them appear in SM |
-| **Requirements on the instance** | besides the database, the instance carries the embedding model **in the memory of every application process**; when choosing the instance size that is a line item of its own, and it multiplies as the number of workers grows (E-3) |
-| **`infra/common`, ECR** | no difference: a call to the platform's `service-ecr` module with the service's name |
-| **Alarms** (`infra/envs/<env>`) | the alarm on `5xx` and the filters for authorization and limit refusals come from the platform's `service-observability` module. On top of it: the p95 duration of `POST /documents` (it is ingest that first runs into the integration's ceiling, §3.7), the p95 of search, the success shares and the route metrics of §8.7 — they need to know the route, so they live in the service's root |
-| **The runbook's "Verify" section** | the characteristic operation is to create a document, find a fragment in it and delete it; in the logs, look at `op_completed` with the `stage_ms` breakdown |
+| **The worker container** — added on top of the default | the application's image with another command (the framework specification, "Brief: work outside the request"). On the project's own network only; no port; its own log stream in the service's log group. The image's health check asks the HTTP route, which the worker does not serve, so the compose file switches it off for this container. Its stop grace period is long enough for a short task to finish; a long one is cut by a rollout and delivered again. A task queued by one release is run by the next, so the task's name and its three values change under the rule migrations follow: compatibly, a breaking change split across two releases |
+| **The broker container** — added on top of the default | the official RabbitMQ image at a pinned version, on the project's own network only, with no port published. A named volume and a **fixed hostname**: RabbitMQ keeps its data under its node's name, which contains the hostname, so a container recreated under a new one starts empty beside the old data. The application does not wait for it to start: an upload answers `503` while it is away, and everything else works |
+| **The `model-cache` volume** — added on top of the default | mounted into the application's container and into the worker's; without it the library downloads the embedding model anew for every rebuilt image, and on staging/prod that lengthens the first response after a rollout (the load time is visible in `startup_completed`, §8.8) |
+| **Secrets in SM** (`infra/envs/<env>`) | the set of secrets is in §3.8, the "Secrets (staging / prod)" row; it is not duplicated here. The service has no external providers, so no keys to them appear in SM, and the broker has no secret (§3.8, "The task queue") |
+| **Requirements on the instance** | besides the database and the broker, the instance carries the embedding model **in the memory of every process that embeds** — the application and the worker, so twice from the start; when choosing the instance size that is a line item of its own, and it multiplies as the number of processes grows (E-3). The database volume holds the uploaded files as well as the index: its size grows with the corpus itself, not only with the chunks cut from it |
+| **`infra/common`, ECR** | no difference: a call to the platform's `service-ecr` module with the service's name — one repository, since the worker runs the application's image |
+| **Alarms** (`infra/envs/<env>`) | the alarm on `5xx` and the filters for authorization and limit refusals come from the platform's `service-observability` module. On top of it: the p95 of an upload request and of an indexing run, the p95 of search, the success shares, the alarm on uploads that were accepted and never finished, and the route metrics of §8.8 — they need to know the route, so they live in the service's root |
+| **The runbook's "Verify" section** | the characteristic operation is to create a document, read it until it is `indexed`, find a fragment in it and delete it; in the logs, look at the task's `op_completed` with the `stage_ms` breakdown. The runbook also answers what to do about a document that stays `pending` |
 
 ---
 
@@ -1444,12 +1890,13 @@ conventions — defaults". Only the deviations and additions are here.
 | Item | Difference |
 |---|---|
 | **Tests in `ci`** | on top of the unit tests, an integration run against a running `pgvector` is mandatory: a schema with the `vector` type and a query with a distance operator are not checked by fakes. The database container is brought up by the job itself |
+| **Tests of the queue** | three levels, each catching what the one before cannot. The use cases, on fakes: one test per branch of the check (§8.6) — a superseded upload, a deleted document, an upload that was rolled back, the attempt cap, a repeated task, a failure that arrives after a newer upload — and one per way a run ends: each refusal, the time limit reached inside the embedding, a database that is away and comes back with the vectors kept. The task function, called directly on a real Postgres, both stacks: no broker is needed to test what a task does — including that a task picked up before its upload's request has committed waits for it, and one whose request rolled back is skipped at once. And a real RabbitMQ container, brought up by the job itself, for what only a broker shows: the image's worker command indexes a queued upload, on each stack; a worker killed mid-task resumes and the attempt is counted; tasks survive a restart of the broker; the queue is declared durable, of the quorum type and with no delivery limit; a publish to a stopped broker fails within `INDEXING_PUBLISH_TIMEOUT`, and one to a broker with no such queue does not succeed into nothing; a worker whose child cannot build what a run needs runs no task, and the queued task is still in the queue afterwards. The end-to-end suites keep running without a broker, on a queue double the test drains after the response |
 | **The grounding test** | a contract test: a document with a unique sentinel fact → a search for that fact returns the fragment containing it. It catches a retrieval regression that the unit tests let through (the threshold, normalization, a mismatch between the ingest model and the query model) |
 | **`docker build` in `ci`** | the image is heavy because of `onnxruntime`; the layers are cached, but the model is **not** baked into the image (§11), so the size is kept in check by a separate step in the pipeline |
 | **Migrations** | the first migration creates the `vector` extension and needs privileges that the database owner has in the service's container; on a managed DBMS that would become a separate question |
-| **Smoke after a rollout** | `GET /api/rag-documents/health` answers `200` only after the model is loaded into memory, and on a cold volume it is downloaded first. The smoke check is obliged to retry until readiness within a bounded waiting window, otherwise the rollout will fail spuriously |
-| **The order in `deploy`** | no difference: migrations before the container comes up |
-| **Two web stacks** | the service ships both (ADR A-16), so the framework specification's tests for such a service are mandatory here: the catalogs the two migration tools build are compared — the `vector` extension, the RLS switches and both policies included; the migration step of either stack, run against a database the other built, fails and leaves its tables as they were; every end-to-end test runs against both applications; a parity suite compares their answers to the same requests; a document one stack ingested is read, searched, replaced and deleted by the other; and the image's command is started as a process for each. The end-to-end tests are written on the platform's framework-free client (`holahost_http.testing.AsgiClient`). `ci-image` builds an image of each stack and checks that it carries that stack and nothing of the other |
+| **Smoke after a rollout** | `GET /api/rag-documents/health` answers `200` only after the model is loaded into memory, and on a cold volume it is downloaded first. The smoke check is obliged to retry until readiness within a bounded waiting window, otherwise the rollout will fail spuriously. The smoke check says nothing about the worker: a rollout whose worker does not start is green, and is caught by the alarm on uploads that never finish (Metrics) |
+| **The order in `deploy`** | no difference: migrations before the containers come up. A rollout recreates the worker as well, so a run in progress is cut and its task delivered again — one attempt spent (§3.7) |
+| **Two web stacks** | the service ships both (ADR A-16), so the framework specification's tests for such a service are mandatory here: the catalogs the two migration tools build are compared — the `vector` extension, the RLS switches and every policy included; the migration step of either stack, run against a database the other built, fails and leaves its tables as they were; every end-to-end test runs against both applications; a parity suite compares their answers to the same requests; a document one stack ingested is read, searched, replaced and deleted by the other, and an upload one stack accepted is indexed by the other's worker; and the image's commands — the application's and the worker's — are started as processes for each. The end-to-end tests are written on the platform's framework-free client (`holahost_http.testing.AsgiClient`). `ci-image` builds an image of each stack and checks that it carries that stack and nothing of the other |
 
 ---
 
@@ -1469,19 +1916,20 @@ These four know no web framework and no ORM. Each web stack consumes them throug
 
 ### Backend — Domain
 
-- `R-01` Value objects — the identifiers, `OwnerSubject`, `DocumentName`, `MimeType`, `ChunkIndex`, `PageNumber`, `Embedding` with dimension and norm checks
-- `R-02` The `Document` and `Chunk` entities — the factory methods and the invariants of §4.2–4.3
+- `R-01` Value objects — the identifiers, `OwnerSubject`, `DocumentName`, `MimeType`, `ChunkIndex`, `PageNumber`, `Embedding` with dimension and norm checks, `DocumentStatus`, `IndexingFailure`
+- `R-02` The `Document` and `Chunk` entities — the factory methods, the invariants of §4.2–4.3 and the upload's transitions: submit, start an attempt, complete, fail
 - `R-03` Domain exceptions
 
 ### Backend — Application
 
-- `R-04` The ports of §8.0 — protocols with declared `raises` and a concurrency contract; includes `TextFragment` and `SimilarityScore` (the application layer, not the domain — §4.1)
+- `R-04` The ports of §8.0 — protocols with declared `raises` and a concurrency contract; includes `TextFragment` and `SimilarityScore` (the application layer, not the domain — §4.1), `DocumentSources` and `IndexingQueue`
 - `R-05` DTOs — the use cases' commands and `DocumentView`
-- `R-06` Application exceptions and their identities on the wire
-- `R-07` UC-R1 — creating a document
-- `R-08` UC-R2 — replacement: the pipeline outside the transaction, the lock and the repeated check inside, the retry on `ConcurrentUpdateError`
-- `R-09` UC-R3 — search with a threshold and top K
+- `R-06` Application exceptions and their identities on the wire and in `failure`; the closed list of an upload's failures
+- `R-07` UC-R1 — creating a document: the document, its file and its task in one transaction
+- `R-08` UC-R2 — replacement: the next upload under the row lock, superseding one still pending; the retry on `ConcurrentUpdateError`
+- `R-09` UC-R3 — search with a threshold and top K; the refusal of a document with nothing indexed
 - `R-10` UC-R4 and UC-R5 — metadata and deletion
+- `R-33` UC-R6 — indexing: the check before every write, the attempt counted before the work, the pipeline between two transactions with the embedding in batches and the run's own time limit, waiting out an unreachable database inside the run, the failure path; `FailIndexingUseCase`
 
 ### Backend — Infrastructure
 
@@ -1492,8 +1940,10 @@ These four know no web framework and no ORM. Each web stack consumes them throug
 - `R-15` PDF, DOCX, MD and TXT parsers with page provenance
 - `R-16` A chunker on the model's tokenizer — the window and the overlap, without crossing fragments
 - `R-17` The `fastembed` embedder — loading the model at start-up, the cache in a volume, thread safety
-- `R-18` The ingest/read buckets, the mapping of routes onto them and the ceilings by identity kind; the counter is `InMemoryRateLimiter` from `LIB-02`
-- `R-19` The declaration of the service's own event fields (`document_id`, `chunk_count`, `hits`, `top_score`, `stage_ms`) on top of the core from `LIB-03`; the `stage_ms` instrumentation in the interface layer
+- `R-18` The ingest/status/read buckets, the mapping of routes onto them and the ceilings by identity kind; the counter is `InMemoryRateLimiter` from `LIB-02`
+- `R-19` The declaration of the service's own event fields (`document_id`, `version`, `attempt`, `chunk_count`, `hits`, `top_score`, `stage_ms`) on top of the core from `LIB-03`; the `stage_ms` instrumentation in the task layer
+- `R-34` The upload's state and the stored files — the columns of `documents`, the `document_sources` table and its policy, as a migration of each tool; the `DocumentSources` adapter of each stack; chunk inserts in batches; the document's lock taken by its identifier, in `add()` and in `get(lock=True)` of each stack's repository
+- `R-35` The task queue — Celery's configuration (a durable quorum queue with no delivery limit, publisher confirms, acknowledgement after the task, redelivery of a killed or timed-out run, the hard time limit, the time a child process is given to start; Celery neither takes over the loggers nor redirects the process's output) and the `IndexingQueue` adapter with its publish timeout; written once, for both stacks
 
 ### Backend — Interface
 
@@ -1502,17 +1952,18 @@ These four know no web framework and no ORM. Each web stack consumes them throug
 - `R-22` `ERROR_CONTRACT` — the "error → status" table, the refusal logger and the list of types that answer `500` mutely; the mechanics come from `LIB-02`
 - `R-23` `GET /api/rag-documents/health` with a database check and a model-readiness check
 - `R-24` The composition root — assembling the dependency container
+- `R-36` The indexing task — the function that calls UC-R6, records a failure nobody foresaw (§8.7), times the stages and writes the completion event; the worker's entry point per web stack behind one Celery target: configuration alone in the parent process; the database handle, the RLS guard and the model built in the pool's child, which exits if it cannot build them and runs no task before it has
 
 ### Infrastructure
 
-- `R-25` The Dockerfile and `docker-compose.yml` — the application, `pgvector`, the database volume and the model-cache volume
+- `R-25` The Dockerfile and `docker-compose.yml` — the application, the worker, `pgvector`, RabbitMQ, the database, broker and model-cache volumes
 - `R-26` The `infra/common` TF root — a call to the platform's `service-ecr` module
-- `R-27` The `infra/envs/<env>` TF root — a call to the platform's `service-observability` module (the log group, the SNS topic, the `5xx` alarm), its own value-less secrets, the metric filters of the "Metrics" section, four alarms (ingest p95, search p95, two success shares) and a dashboard on which **every** published metric is visible: a filter with no alarm and no widget is a metric nobody will ever open
+- `R-27` The `infra/envs/<env>` TF root — a call to the platform's `service-observability` module (the log group, the SNS topic, the `5xx` alarm), its own value-less secrets, the metric filters of the "Metrics" section, seven alarms (upload p95, indexing p95, search p95, three success shares, uploads accepted and never finished) and a dashboard on which **every** published metric is visible: a filter with no alarm and no widget is a metric nobody will ever open
 - `R-28` `docs/runbook.md` — sections per environment, the four mandatory questions
 
 ### CI/CD
 
-- `R-29` The trigger stub and the `ci` pipeline — the hooks, the unit tests, the integration run against `pgvector`, the grounding test, `docker build`, `terraform plan`
+- `R-29` The trigger stub and the `ci` pipeline — the hooks, the unit tests, the integration run against `pgvector` and against RabbitMQ, the grounding test, `docker build`, `terraform plan`
 - `R-30` The `deploy-staging` pipeline — apply, build and push, SSM with the migrations and the rollout, smoke with a wait for the model to warm up
 - `R-31` The `promote-prod` pipeline — resolving the digest without a rebuild, the migrations, the rollout, smoke, the approval gate
 - `R-32` The Makefile — `include ../../make/common.mk` plus the service's name and the image size ceiling
@@ -1525,7 +1976,7 @@ The single source is the structured log event (A-14): there is neither a metrics
 in the topology, so **everything listed here is derived from `op_completed`'s fields** — by a standing
 filter when a number can be got out of the line, and by a Logs Insights query over the same group when
 unique values or a ratio of metrics are needed. A metric with no field behind it in the event does not
-appear here — instead there is a line about what is missing. The event's shape is §8.7; the core of
+appear here — instead there is a line about what is missing. The event's shape is §8.8; the core of
 the fields and its name are a platform contract (the framework specification).
 
 The filters are split between two places, and the boundary runs along knowledge of the service: what is
@@ -1544,24 +1995,34 @@ They answer the question "is the service healthy and within its budgets?".
 
 | Metric | Source | Where the filter is | Alarm | Why |
 |---|---|---|---|---|
-| 5xx rate | `outcome = InternalError`, `AuthenticationUnavailableError` or `5*` | the module | yes | the service's own failures, and the one that is not: tokens cannot be validated at all |
-| ingest p95 duration | `duration_ms` where `route = POST /documents` | the service | yes, `extended_statistic = p95` | keeping `INGESTION_P95_BUDGET` in check |
+| 5xx rate | `outcome = InternalError`, `AuthenticationUnavailableError` or `5*` | the module | yes | the service's own failures, and the one that is not: tokens cannot be validated at all. The filter reads `outcome`, not the route, so it also counts a task's line that ended `InternalError` — a defect in the worker rings the same alarm as one in a request. It does not count `503 IndexingUnavailableError`, which is logged under its own identity; a broker outage shows in the upload success rate below |
+| upload p95 duration | `duration_ms` where `route = POST /documents` | the service | yes, `extended_statistic = p95` | keeping `ACCEPT_P95_BUDGET` in check; it is what a slow broker or a slow write of the file shows up in |
+| indexing p95 duration | `duration_ms` where `route = TASK index_document` and `outcome = success` | the service | yes | keeping `INDEXING_P95_BUDGET` in check — the warning before runs start hitting the time limit |
 | search p95 duration | `duration_ms` where `route = POST /documents/{id}/search` | the service | yes | keeping `SEARCH_P95_BUDGET` in check |
-| ingest success rate | metric math `success / (success + failure)` | the service | yes | catches a degradation that no single error class shows |
-| search success rate | the same over the search routes | the service | yes | likewise |
-| ingest breakdown by stage | `stage_ms.{parse,chunk,embed,persist}` | the service | no | shows what the budget runs into before it is exceeded |
+| upload success rate | metric math `success / (success + failure)` over the upload routes | the service | yes | the share of uploads the request accepted; a broker outage is what drops it |
+| indexing success rate | the same over the task's lines: `outcome = success` against the outcomes that end an upload `failed` (§8.8). `skipped` counts on neither side | the service | yes | the share of accepted uploads that became searchable. **The upload success rate cannot stand in for it**: with every file failing in the worker, every request still answers `202` |
+| uploads accepted and never finished | metric math over a window longer than the time limits: upload lines with `outcome = success` were written, and no task line was | the service | yes | the only thing that notices a worker that is not running, or a queue that lost its tasks: neither writes a line, the health route stays green, and callers see only `pending` |
+| search success rate | the same as the upload's, over the search routes | the service | yes | catches a degradation that no single error class shows |
+| indexing breakdown by stage | `stage_ms.{parse,chunk,embed,persist}` of the task's lines | the service | no | shows what the budget runs into before it is exceeded |
+| indexing reruns | task lines with `attempt > 1` | the service | no | runs that follow one that was killed; a steady non-zero value means the worker is being killed under a kind of document, or rollouts keep cutting long runs |
+| time limit hits | `outcome = IndexingTimedOutError` | the service | no | documents the limits let in and the worker cannot finish — the sign that `MAX_CHUNKS_PER_DOCUMENT` and the time limit disagree |
 | authorization refusal rate | `outcome = UnauthorizedError` / `403` | the module | no | a spike means the caller is configured wrongly, or brute force |
 | limit refusal rate | `outcome = RateLimitExceededError` | the module | no | confirms that `RATE_LIMIT_*` is adequate |
 | size refusal rate | `outcome = UploadTooLargeError` / `PayloadTooLargeError` | the service | no | tells "ran into the application limit" from "ran into the transport one", that is, into different numbers of §7.6 |
 | file-type refusal rate | `outcome = UnsupportedMediaTypeError` | the service | no | growth means the caller sends a format that is not in the whitelist |
-| parse refusal rate | `outcome = DocumentParseError` | the service | no | separates "the file is broken" from "the format is unsupported"; growth with the set of formats unchanged means a parser regression |
+| parse refusal rate | `outcome = DocumentParseError`, on the task's lines | the service | no | separates "the file is broken" from "the format is unsupported"; growth with the set of formats unchanged means a parser regression |
 | transport contract violation rate | `outcome = MalformedRequestError` | the service | no | `X-Request-ID` is set by every normal entry path, so a non-zero value means the caller is going around the gateway |
 | process warm-up time | `startup_completed.duration_ms` | the service | no | explains a readiness failure after a rollout; the smoke check waits for exactly this |
 
 What is not on this list and why: **retries on `ConcurrentUpdateError`** — `retry_on_concurrent_update`
 retries the transaction silently, and what comes out is either a success or a refusal, so the number of
-retries does not land in any field; counting it needs a separate event, not a filter. **Log delivery
-latency** is a property of the collector, not of the service.
+retries does not land in any field; counting it needs a separate event, not a filter. **The queue's
+depth and the time a task waits in it** — the broker knows both and exports neither to the log group;
+a growing backlog shows only indirectly, as callers reading `pending` for longer. Publishing them
+means an agent beside the broker, which the topology does not have (A-14). **A run that was killed**
+writes nothing, so it cannot be counted directly — the next run's `attempt` is its trace. **A run
+waiting for the database** writes nothing either until it ends; the outage itself is loud enough in
+the requests' lines. **Log delivery latency** is a property of the collector, not of the service.
 
 ### Product metrics
 
@@ -1571,14 +2032,15 @@ knowledge of the code, so the wording here is in the language of the product rat
 | Metric | Source | Why |
 |---|---|---|
 | Documents uploaded over a period | a `COUNT(*)` query | the corpus's growth; the basic measure of the service's adoption |
-| Document replacements over a period | `route = PUT /documents/{id}`, `outcome = success` | how often content is updated rather than added — different host scenarios |
+| Document replacements over a period | `route = PUT /documents/{id}`, `outcome = success` — replacements accepted, whatever became of them | how often content is updated rather than added — different host scenarios |
 | Deletions over a period | `route = DELETE /documents/{id}`, `outcome = success` | together with the uploads it gives the corpus's net growth |
 | Searches over a period | `route = POST /documents/{id}/search`, `outcome = success` | consumption activity; the denominator for almost everything below |
 | Searches per document | searches ÷ documents | whether the upload pays off: a document nobody searches was ingested for nothing |
 | Share of productive searches | `hits > 0` ÷ all searches | **the main product quality metric**: the share of queries the service answered with anything at all |
 | Share of empty searches | `hits = 0` | the same from the other side, and a proxy for an inflated `SIMILARITY_THRESHOLD` |
 | `top_score` distribution | `top_score` | a direct basis for calibrating the threshold by measurement rather than by eye |
-| Distribution of the number of chunks per document | `chunk_count` | the size of a typical document in the units the service operates in; it also shows how close `MAX_CHUNKS_PER_DOCUMENT` is getting |
+| Distribution of the number of chunks per document | `chunk_count` of the task's lines | the size of a typical document in the units the service operates in; it also shows how close `MAX_CHUNKS_PER_DOCUMENT` is getting |
+| Share of uploads that could not be indexed | the task's lines whose `outcome` is a refusal of the file ÷ all that ended | how often owners send what the service cannot read — an image-only PDF, a document past the limits; the case for OCR or for raising a limit is made from this number |
 | Unique owners over a period | `sub` | how many subjects actually use the service, rather than how many integrations are connected |
 | Unique callers over a period | `client_id` | the same from the integrations' side |
 
@@ -1596,7 +2058,10 @@ omission.
 | Stage | The fork |
 |---|---|
 | 3 | The value of `SIMILARITY_THRESHOLD`: 0.30 is a starting value, to be calibrated by measurement on real guidebooks at the first implementation |
-| 3 | Confirming `INGESTION_P95_BUDGET` by measurement on the target instance; if it is missed, `MAX_CHUNKS_PER_DOCUMENT` is reduced |
+| 3 | Confirming the indexing figures by measurement on the target instance: `MAX_PARSED_TEXT_LENGTH`, `MAX_CHUNKS_PER_DOCUMENT`, `INDEXING_P95_BUDGET` and the two time limits are derived from ~0.04 s per chunk, not measured. A document at the limit is indexed on the dev stack; if it does not fit, `MAX_CHUNKS_PER_DOCUMENT` is reduced rather than the time limit raised past the broker's acknowledgement timeout |
+| 3 | Confirming `ACCEPT_P95_BUDGET` the same way, with a file at `MAX_UPLOAD_SIZE` |
+| 3 | The embedding batch (256 chunks) is a starting value: the worker's peak memory and how often the time limit is checked both depend on it, and it is settled in the same measured run |
+| 3 | How long the swap of a document at the limit holds its lock — deleting and inserting 5,000 chunks in one transaction. A replacement or deletion arriving meanwhile waits `2 s` three times and then answers `500`; if the measured swap is longer than that, the wait a request is given for this lock is what changes |
 
 ## Extensions
 
@@ -1606,36 +2071,55 @@ for by the design. The format of an entry: **why and under what conditions** →
 the code — no flags, no stubs.
 
 Extensions common to every microservice of the platform are kept in the framework specification,
-section "Shared extensions" (S-1 asynchronous execution, S-2 persistent rate-limit counters, S-3
-scaling, S-4 direct calls from the browser, S-5 local grants, S-6 introducing an ORM). Here there is
-only what is specific to this service, including its delta to the shared entries.
+section "Platform-wide extensions" (S-2 persistent rate-limit counters, S-3 scaling, S-4 direct calls
+from the browser, S-5 local grants, S-6 introducing an ORM). Here there is only what is specific to
+this service, including its delta to the shared entries.
 
-### E-1. Asynchronous indexing (a delta to the shared S-1)
+E-1, asynchronous indexing, is no longer an extension: it is the design (A-17 – A-21). Its number
+is not reused.
 
-**Why here in particular.** Synchronous ingest (A-1) does not hold up in four scenarios:
+### E-4. Files larger than the gateway's payload ceiling
 
-| Scenario | Why synchronous will not work |
-|---|---|
-| Large documents (hundreds of pages) | the parse → chunk → embed chain runs into the integration's ceiling before it runs into the service's own limits; the caller gets a timeout even though the work continues |
-| A bulk upload of a corpus | dozens of documents in a row occupy the online-request workers and crowd search out |
-| A change of `EMBEDDING_MODEL` | re-indexing the whole corpus synchronously is impossible in principle — that is a background operation by definition |
-| A transient failure of the embedder or the database | right now the error is returned to the caller, and they have to send the file again |
+**Why.** `MAX_UPLOAD_SIZE` is held at 8 MiB not by indexing — that left the request — but by the
+platform's entry: the API Gateway refuses a body over 10 MB, and that ceiling cannot be raised. A
+file of 15 MB or more therefore cannot arrive through the service's own route at all.
 
-**The delta to the shared decision.** There is one task type — indexing a document; the handler's
-idempotency goes by the "document + version of the chunk set" pair. What is specific and not in the
-shared S-1: **the source file will have to be stored** between acceptance and processing (A-10 stops
-applying) — either as a `bytea` in the database or in an S3 bucket of the service with an IAM policy on
-the instance. That, not the queue, is the most expensive part of the extension here.
+**The decision.** The file goes straight to object storage by a signed link, around the gateway, in
+three steps: the caller asks for an upload and gets the document's identifier and a link; uploads
+the file to that link; tells the service it is done, and the service queues the indexing. The
+worker reads the file from the bucket instead of the database. One path for every size is better
+than two, so with this extension the stored files move to the bucket altogether (A-19 is revisited)
+and `document_sources` keeps a reference instead of the bytes.
 
-**What changes in the contract.** `create` and `replace` → `202` + `document_id` + `status`; the
-metadata gains `status` (`pending | indexing | indexed | failed`) and `failure_reason`; a search over a
-document in `pending` → `409 DocumentNotReadyError`. On a replacement the previous version stays
-available for search while the new one is being indexed — A-6's atomicity is preserved, but it is
-provided by the chunk set's version rather than by one short transaction.
+**What changes.** The upload contract becomes three calls instead of one, for every caller. The
+service gains a bucket, a policy for the instance's role to read and write it, an expiry rule for
+uploads that were started and never finished, and a second mechanism of owner isolation beside
+row-level security — the object's key — which is the main cost. Deleting a document has to delete
+an object as well, and can fail halfway.
 
-**The trigger.** The ingest p95 approaches the integration's ceiling, or the first bulk/reindex scenario
-appears. The same goes for "files larger than `MAX_UPLOAD_SIZE` are needed": the limit cannot be raised
-while staying synchronous — it would run into that same ceiling.
+**The trigger.** The first document that does not fit `MAX_UPLOAD_SIZE` and cannot be split.
+
+### E-5. Indexing the corpus again
+
+**Why.** A change of the parser, of the chunking parameters or of `EMBEDDING_MODEL` leaves every
+stored document indexed the old way. The files are kept so that this needs nothing from the owners
+(A-19).
+
+**The decision.** An operator's command, not a route: it lists the documents and queues one indexing
+task per document, for the upload whose content is served. Listing across owners is what the
+application's role cannot do — row-level security shows it one owner at a time — so the command
+connects as the role that applies migrations, reads identifiers, versions and owners only, and
+publishes; the indexing itself runs in the worker, under each owner's scope, like any other. The
+same command, filtered to documents that have read `pending` for too long, is what puts back tasks
+a broker lost.
+
+**What changes.** UC-R6's check accepts a task for an upload that is already `indexed`, when the
+task says it is a reindexing; a change of the model's dimensionality is also a schema migration,
+which a reindexing does not replace. The contract does not change: a document being indexed again
+stays searchable from its current chunks until the new ones are swapped in.
+
+**The trigger.** The first change of the model, the parser or the chunking that has to reach
+documents already stored.
 
 ### E-2. An ANN index for vector search
 
@@ -1657,23 +2141,24 @@ where `SEARCH_P95_BUDGET` stops holding.
 
 ### E-3. Scaling the service (a delta to the shared S-3)
 
-**What is specific.** The embedding model is loaded into the memory of **every** process, so the number
-of workers multiplies the instance's RAM consumption — that, not CPU, is the main constraint here.
-Ingest and search compete for CPU within one process; splitting the roles (processes for ingest and
-processes for search) removes the competition and fits naturally with E-1.
+**What is specific.** The embedding model is loaded into the memory of **every** process that embeds,
+so the number of processes multiplies the instance's RAM consumption — that, not CPU, is the main
+constraint here. The roles are already split: search runs in the application and indexing in the
+worker, so the two no longer share a process, though on one instance they still share its cores.
+What scales independently is the worker: more child processes, or more worker containers, each
+with a model of its own. Nothing in the design forbids it — every write of the worker re-checks the
+upload's version under the document's row lock (§8.6) — but it has not been run that way.
 
-**The trigger.** The search p95 stops fitting into the budget while ingests run in the background.
+**The trigger.** Uploads wait in the queue for longer than callers accept, or the search p95 stops
+fitting into the budget while indexing runs on the same cores.
 
 ## Stage 9. Architecture Decision Records
 
 A consolidation of the drafts accumulated over stages 1–8. The identifiers are preserved — the
 specification's text refers to them. The format: Context → Decision → alternatives → Consequences.
 
-**A-1. Synchronous ingest**
-Context: the framework specification fixes only synchronous HTTP between components, and there are no queues or event integrations in the topology; a host's document is a few megabytes.
-Decision: parsing, chunking, embedding and writing are performed inside a single HTTP request; what is returned outwards is an already `indexed` document.
-Rejected: asynchronous indexing with a `pending` status and polling (it requires a worker and a queue — components the topology does not have); a background task inside the process (it is lost on a container restart and gives no feedback about an error).
-Consequences: the caller gets a search-ready document in one request and builds no polling. In exchange, the file size ceiling turns out to be tied to a time budget, and a transient failure of the pipeline is returned to the caller — the file will have to be sent again.
+**A-1. Synchronous ingest** — superseded by A-17.
+It held while a document was a few megabytes of short text: one request returned a search-ready document, and the caller built no polling. What it cost is what ended it — the amount of text a document may hold was tied to the time one request may take.
 
 **A-2. Vector search — `pgvector` in the service's own database**
 Context: storing embeddings in a `bytea` and computing the cosine with numpy inside the process is justified for a short-lived process with one document per session; here the service is always-on and there are many documents.
@@ -1685,7 +2170,7 @@ Consequences: a search is performed by one SQL query, the vectors do not travel 
 Context: `llm-client` is a facade over external LLM providers; the embedding model in Holahost is local (`fastembed`, ONNX inside the process) and has no external provider.
 Decision: the embeddings stay inside `rag-documents`; they do not pass through `llm-client`.
 Rejected: embeddings as one more kind of `llm-client` operation (it adds a network hop and the serialization of vectors to ingest's hot path, for a uniformity that does not exist with a local model).
-Consequences: ingest and search do not depend on another service's availability and do not pay a network hop per chunk. In exchange, the model occupies memory in every process, which multiplies RAM when scaling (S-3), and changing the model stays this service's local decision.
+Consequences: ingest and search do not depend on another service's availability and do not pay a network hop per chunk. In exchange, the model occupies memory in every process that embeds — the application and the worker, so twice from the start — which multiplies RAM when scaling (S-3), and changing the model stays this service's local decision.
 
 **A-4. The unit of ownership and of search is `Document`, with no `Collection` entity**
 Context: previously a rigid "email ↔ one guidebook" binding was in force; on the platform the owner becomes the token's subject, and a domain-agnostic `Collection` container was discussed.
@@ -1695,9 +2180,9 @@ Consequences: one entity and one level of indirection fewer — a simpler schema
 
 **A-6. Replacing a document is an atomic operation of the service, not a pair of calls by the caller**
 Context: replacing the content is a mandatory scenario (the guidebook was updated); if the caller assembles it from `delete` + `create`, there is a window between the calls in which the document does not exist, and a failure of the second call loses the data.
-Decision: `rag-documents` provides a replacement operation against an existing `document_id`; parsing, chunking and embedding are performed before the transaction opens, and the transaction holds only the deletion of the previous chunks and the writing of the new ones; on any error in the pipeline the previous version stays intact and the `document_id` does not change.
+Decision: `rag-documents` provides a replacement operation against an existing `document_id`. The request stores the new upload beside the content being served and touches none of it; the worker indexes the upload outside any transaction and then, in one transaction, checks that it is still the document's last upload and swaps the chunks whole (A-17). On any refusal or failure the previous content stays served and the `document_id` does not change.
 Rejected: `delete` + `create` on the caller's side (not atomic, loses data on a failure, changes the `document_id` and breaks consumers' references); create-then-delete in the reverse order (there is no window of emptiness, but on a failure an orphaned document remains and the caller is obliged to clean it up); versioning the document with several live versions (an extra entity and rules for choosing a version during search — not needed for this iteration).
-Consequences: consumers' identifiers do not go stale, a repeated replacement after a timeout converges to the same state, and an observer never sees the document in an intermediate form. In exchange, rolling back to the previous version is impossible — no history of the content is kept.
+Consequences: consumers' identifiers do not go stale, a repeated replacement after a timeout converges to the same state, and a search never sees the document in an intermediate form. In exchange, rolling back to the previous version is impossible — no history of the content is kept — and between the request and the swap the document's `status` and its served content describe two different uploads, which a caller has to know (§7.2).
 
 **A-5. The `holahost-auth` middleware is a shared library of the monorepo, developed within the scope of this specification**
 Context: the framework specification obliges every service to validate JWTs offline by one and the same procedure; there are already two such services in this iteration, and there will be more.
@@ -1708,7 +2193,7 @@ Consequences: a critical check exists in a single copy and is fixed and tested o
 **A-7. No ANN index is created: exact search within a document**
 Context: `pgvector` is chosen (A-2), but it has two modes — an exact scan and an approximate ANN index (HNSW/IVFFlat); in this iteration a search is always limited to a single `document_id`, that is, to a selection of ≤ `MAX_CHUNKS_PER_DOCUMENT`.
 Decision: no ANN index is created; a btree on `chunks(document_id)` narrows the selection, and the exact cosine distance is computed within it.
-Rejected: HNSW right away (recall < 100 % and three parameters to tune for the sake of a selection of hundreds of rows, where a scan is faster); IVFFlat (the same, plus the need to rebuild the lists as the data grows). Introducing ANN is described as extension E-2 and is switched on together with multi-document search.
+Rejected: HNSW right away (recall < 100 % and three parameters to tune for the sake of a selection of at most a few thousand rows, which a scan reads within the search budget); IVFFlat (the same, plus the need to rebuild the lists as the data grows). Introducing ANN is described as extension E-2 and is switched on together with multi-document search.
 Consequences: recall is exactly 100 %, the query plan is predictable, and there is nothing to tune. In exchange, the cost of a search is linear in the number of chunks in the selection — as soon as the selection stops being limited to one document, E-2 will be needed.
 
 **A-8. The rate-limit counters are in the process's memory, without persistence**
@@ -1720,14 +2205,11 @@ Consequences: neither a new component nor a write to the database on the hot pat
 **A-9. Synchronous handlers in a threadpool, without an async stack**
 Context: the hot path is a CPU-bound embedding (`fastembed`/`onnxruntime`, a synchronous API with no asynchronous counterpart) plus short database queries; the service makes no long external calls.
 Decision: the endpoints are synchronous `def`s, which FastAPI executes in a threadpool; SQLAlchemy Core and `psycopg` are synchronous.
-Rejected: async handlers with async SQLAlchemy and an async `psycopg` pool — the embedding would have to be moved into `to_thread` anyway (otherwise the one event loop per process blocks for seconds and every parallel request stalls), which is to say the threadpool does not disappear but a manual bridge and a silent degradation in the "forgot the `to_thread`" case are added to it; and there is no throughput gain with a profile of "a few connections, milliseconds of I/O waiting". A revisit is due when outgoing calls appear on the hot path (a queue, a remote embeddings provider, calls to other services).
+Rejected: async handlers with async SQLAlchemy and an async `psycopg` pool — the embedding would have to be moved into `to_thread` anyway (otherwise the one event loop per process blocks for seconds and every parallel request stalls), which is to say the threadpool does not disappear but a manual bridge and a silent degradation in the "forgot the `to_thread`" case are added to it; and there is no throughput gain with a profile of "a few connections, milliseconds of I/O waiting". A revisit is due when outgoing calls appear on the hot path (a remote embeddings provider, calls to other services). Publishing a task is the one outgoing call a request makes, and it is not that trigger: one call per upload, on the route with the lowest rate limit, bounded by `INDEXING_PUBLISH_TIMEOUT` — it occupies a pool thread for milliseconds, as a database write does. The embedding that used to hold a pool thread for seconds on an upload is now the worker's.
 Consequences: a simple synchronous infrastructure layer, and the "a blocking call inside a coroutine" class of error does not exist. In exchange, concurrency is bounded by the thread pool's size, and when it is exhausted requests queue up rather than being refused explicitly.
 
-**A-10. The source file is not stored**
-Context: after parsing and chunking the source is no longer needed for search; storing it requires either a `bytea` in the database or an S3 bucket with an IAM policy.
-Decision: the file lives within the request and is discarded; the service stores chunks and vectors, but not documents as files. "Not stored" here means "not saved as an artifact" — there is no bucket, no column and no path; it is a statement about the service, not about whether the bytes touched a disk (see §3.8, "Parsing").
-Rejected: storing the source for the sake of re-indexing when `EMBEDDING_MODEL` changes (it shifts the role of a file store onto the service; there is no re-indexing in this iteration, and with E-1's arrival storage appears as part of it — that is where it is mandatory) and for the sake of handing the file back to the caller (that is a separate responsibility, not declared in the service's domain).
-Consequences: the service does not become a file store — no S3, no IAM policy, no questions about encrypting files at rest. In exchange, re-indexing when `EMBEDDING_MODEL` changes requires the owner to send the files again.
+**A-10. The source file is not stored** — superseded by A-19.
+It held while the request did all the work: after parsing, the file was needed by nothing. A worker that indexes after the request has answered needs the file to outlive it.
 
 **A-12. SQLAlchemy Core without an ORM**
 Context: the service needs to write documents and chunks, to search vectors and to run migrations; the domain is two entities with no object graphs and no invariants over collections.
@@ -1754,13 +2236,43 @@ Rejected: a `/metrics` endpoint in the Prometheus format (it needs a scraper and
 Consequences: observability appears without a single new component, and the set of fields is checked by the same allowlist that protects against content leaking. In exchange, there are no histograms out of the box and no instant alerts — the percentiles are computed by a query over the logs, with the delivery delay.
 
 **A-15. The embedding model is a multilingual MiniLM-L12, 384 dimensions**
-Context: guidebooks are not written only in English, and the service runs on CPU inside the same container as the API.
+Context: guidebooks are not written only in English, and the model runs on CPU inside the service's own processes.
 Decision: `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` through `fastembed` (the full name is mandatory — `fastembed`'s registry rejects the short one), a 384-dimension vector, a 120-token window against an input limit of 128.
-Rejected: English-only models of higher quality (they lose the language the guidebook was written in — on a multilingual corpus that costs more than the difference in quality); large multilingual models (they do not fit into the ingest budget on CPU and triple the process's memory); an external provider's embeddings (a network call per chunk and a charge for ingest, see A-3).
+Rejected: English-only models of higher quality (they lose the language the guidebook was written in — on a multilingual corpus that costs more than the difference in quality); large multilingual models (on CPU they multiply the time an indexing run takes, and triple the memory of each process that loads one); an external provider's embeddings (a network call per chunk and a charge for ingest, see A-3).
 Consequences: the document's language does not constrain the product, and the 384 dimensions keep the chunks table and the memory compact. In exchange, retrieval quality is lower than that of modern large models, and a chunk's window is hard-limited to 128 tokens — long units of meaning have to be cut.
 
 **A-16. Two web stacks behind the ports: FastAPI over SQLAlchemy, and Django REST Framework over Django ORM**
 Context: the ports isolate the use cases from the framework and from the storage library, so both are replaceable in principle; whether they are replaceable in fact is only known once a second implementation exists and is held to the same contract. The platform fixes the rule for a service that ships both (framework specification, "Two web stacks behind one contract").
-Decision: the service is implemented on both stacks, as equals — in substance and in name. The domain, the use cases, the configuration and what each route does are written once (`interface/http/` for the interface's share, importing neither framework); the storage adapters, the HTTP binding, the entry point and the migrations exist once per stack, each named for its stack and with a peer of the same name on the other: `interface/fastapi` and `interface/django`, `db/sqlalchemy` and `db/django`, `bootstrap_fastapi` and `bootstrap_django`, the Poetry groups `fastapi` and `django`. `import-linter` contracts hold the shared part free of both and each stack free of the other. An image is built for one stack (`WEB_STACK`) and carries nothing of the other, and the stack an environment runs is the value of that build argument in the Dockerfile — this service's decision, not a default of the platform's. It is chosen once: a database is migrated by that stack's tool for its whole life, and moving an existing environment to the other stack is a manual procedure (the runbook). Django ORM is used as a row mapper and a query builder: its models are rows, the entities stay the domain's own, and the repository converts between them — the reasoning of A-12 is unchanged. Owner isolation stays row-level security on both stacks, bound per transaction through the same setting, and the Django stack refuses to start as a role that bypasses it exactly as the FastAPI one does.
+Decision: the service is implemented on both stacks, as equals — in substance and in name. The domain, the use cases, the configuration and what each route does are written once (`interface/http/` for the interface's share, importing neither framework); the storage adapters, the HTTP binding, the entry point and the migrations exist once per stack, each named for its stack and with a peer of the same name on the other: `interface/fastapi` and `interface/django`, `db/sqlalchemy` and `db/django`, `bootstrap_fastapi` and `bootstrap_django`, `worker_fastapi` and `worker_django` (A-21), the Poetry groups `fastapi` and `django`. `import-linter` contracts hold the shared part free of both and each stack free of the other. An image is built for one stack (`WEB_STACK`) and carries nothing of the other, and the stack an environment runs is the value of that build argument in the Dockerfile — this service's decision, not a default of the platform's. It is chosen once: a database is migrated by that stack's tool for its whole life, and moving an existing environment to the other stack is a manual procedure (the runbook). Django ORM is used as a row mapper and a query builder: its models are rows, the entities stay the domain's own, and the repository converts between them — the reasoning of A-12 is unchanged. Owner isolation stays row-level security on both stacks, bound per transaction through the same setting, and the Django stack refuses to start as a role that bypasses it exactly as the FastAPI one does.
 Rejected: Django as a second set of adapters selected at run time by an environment variable (one image would carry both stacks' dependencies, and a typo in an `.env` would start the other stack against the same database); letting the Django stack own a schema of its own (two schemas are two services — a switch would be a data migration); generating the Django migration from the models and accepting whatever names Django chooses (the two stacks would then describe different catalogs, and each would be unable to serve a database the other built); a Django settings module read from the environment (a second source of configuration and a second place for the database password to come from); an unattended switch — each migration declared as a pair and each tool reading the other's record (machinery paid for with every schema change, for a move that happens rarely if ever).
 Consequences: the claim that the framework and the ORM are details is tested rather than asserted — by the catalog comparison, the parity suite and the check that each image carries its own stack alone. In exchange every schema change is written twice, every route binding and storage adapter exists twice, moving an existing environment to the other stack takes manual steps, and the published schema is generated from one stack and held on the other only by tests: a contract change that the parity suite does not exercise can diverge unnoticed.
+
+**A-17. Indexing runs in a worker; the upload contract is two-phase** (supersedes A-1)
+Context: with indexing inside the request, the amount of text a document may hold is bounded by the platform entry's 30 s ceiling, whatever the limits say: a document of several hundred pages times out while the work goes on. Two more needs point the same way — uploading many documents at once, and indexing stored documents again when the model or the chunking changes.
+Decision: a request stores the upload and queues its indexing; a worker — a second process of the same code — indexes it. An upload answers `202` with `status: "pending"`, and the caller reads the document until it is `indexed` or `failed`. Always, for every size: there is no synchronous path for small files. What the pipeline refuses arrives in the document's `failure`, with the identity and the `details` an error response would have carried.
+Rejected: a synchronous path below a size threshold (every caller then handles both contracts, and the threshold becomes a number each of them has to know); a background task inside the API process (lost on a restart, competing with search for the same threads, with no retry); a fourth status, `indexing`, between `pending` and `indexed` (no caller reacts to it differently from `pending` — both mean "read again later" — and what an operator would want from it, whether a run has started and which one, the task's log line already says).
+Consequences: the limits on text and chunks are bounded by indexing time, not by a request's; a crash of the parser on one file takes down one run, not the API; search no longer shares a process with the embedding of uploads. In exchange, every caller polls; a replacement followed at once by a search answers from the previous content; a failed first upload leaves a document behind instead of nothing; and the service has two more containers to run.
+
+**A-18. The queue is the task store: a task is published inside the upload's transaction, before the commit**
+Context: an upload is two writes to two systems — the document and its file to the database, the task to the broker. Whatever the order, a crash between them leaves one without the other, and "a document that reads `pending` with no task anywhere" is the state nothing would ever notice.
+Decision: RabbitMQ holds the tasks — a durable quorum queue on a volume — and the request publishes the task as the last statement of its transaction, waiting for the broker's confirmation, and only then commits. A publish that fails rolls the upload back and the request answers `503`. A commit that fails after the publish leaves a task for an upload that does not exist, which the worker drops. The dangerous state cannot be produced; the harmless one can. The task carries identifiers only — the document, the upload's version, the owner — and the worker acknowledges it after the run, so a killed run is delivered again.
+Rejected: an outbox table and a process that relays it to the broker (it closes the same gap, but with a table that must be readable across owners — the one exemption from row-level security — plus a relay and its schedule, and it makes the broker a signal while the table does the queue's work); publishing after the commit (the gap this decision exists to close); a task table in Postgres polled with `SKIP LOCKED` and no broker (one container fewer, and enough for one worker — but everything the queue and Celery already do would be written and kept here by hand: delivery, redelivery of a run that died, the delay before a retry, the time limits, a child process to contain a run); the file inside the message (megabytes per message against a broker built for small ones, a copy made on every redelivery, and the content out from under row-level security in a place deletion does not reach).
+Consequences: no task table, no relay, no scheduler, and every table stays under row-level security. In exchange, accepting an upload depends on the broker — an outage is a `503`, where an outbox would have accepted and delivered later; a network call sits inside a transaction that holds the document's lock, bounded by a timeout; a task can outrun the commit of its own upload, so the document's lock has to cover a document that is still being created, for the worker to wait on (§8.0); and a task the broker confirmed and then lost — a volume gone, a queue purged — leaves its upload `pending` with nothing to revive it but a new upload (E-5 names the command that would).
+
+**A-19. The uploaded file is stored in Postgres, for as long as its content is served** (supersedes A-10)
+Context: the worker needs the file after the request has answered, so it has to be kept somewhere at least until then. Indexing stored documents again (E-5) needs it for as long as the document lives — and that cannot be decided later, because a file that was not kept is not there to keep.
+Decision: a table of its own, `document_sources`, keyed by document and upload version, under the same row-level security as the chunks. The file is written by the transaction that accepts the upload. It is kept while the content cut from it is served, and deleted when a newer upload replaces that content, when the upload fails, and — by cascade — with the document. A document holds at most two: the served one and the one being indexed.
+Rejected: object storage now (a bucket, a policy for the instance's role, an expiry rule for abandoned uploads, a store to emulate on dev, and a second isolation mechanism beside row-level security — all for files the database holds comfortably at 8 MiB; it arrives with files the gateway cannot carry, E-4); deleting the file once it is indexed (cheaper on disk, and it closes off reindexing for every document uploaded until the day that is reversed); a column of `documents` (a read of a document would carry megabytes, and a replacement has two files at once); keeping the extracted text instead of the file (smaller, but it survives a change of the chunking only, not of the parser).
+Consequences: one transaction covers the document, its file and its task, so there are no orphaned files to collect; isolation stays one mechanism; no new infrastructure. In exchange, the database grows by the size of the corpus itself, and its backups with it; an 8 MiB value is read and written whole, in memory, by the request and by the worker; and the service now holds its owners' documents entire, not only fragments of them — the same content, but a larger loss if the database is ever exposed.
+
+**A-20. One attempt counter, in the database; a task is never handed back to the broker to be retried**
+Context: an indexing run can end in four ways besides success — the file is refused, the database is unreachable, the run is too long, or the process is killed under it — and each needs a different reaction. Celery counts the retries it issues itself; a run whose process was killed issued none, so a file that crashes the worker would be delivered and crash it without end.
+Decision: RabbitMQ and Celery carry what cannot be done without them — holding a task durably, delivering it, delivering it again when a run did not finish, containing a run in a child process and killing one that hangs. Everything else is the run's own. A refusal of the file is recorded at once, and the run is not repeated. An unreachable database is waited out **inside the run**, with a growing pause and no count limit, the task held unacknowledged and the vectors kept — while the database is away there is nowhere to record a failure, and when it is back the run goes on from where it stopped. The run checks its own time limit between steps and records a time-out itself; the pool's hard limit is only the backstop for a call that never returns. The database keeps one integer per upload, `attempts`, written before the work starts, and it is the only budget: past `MAX_INDEXING_ATTEMPTS` the upload ends `failed`. The broker's own limit on redeliveries — twenty by default, after which it drops the task — is switched off for this queue, so that the only thing that ever gives up on an upload is the thing that can record why.
+Rejected: Celery's retry, with its delay and its backoff, for the database being away (a retry publishes the task anew and then lets go of the old one; if that publish fails — a broker that has stopped accepting messages still delivers them — the task is gone and its upload stays `pending`. On a quorum queue the delay also needs a set of delay queues and a topic exchange, or else the delayed task occupies the worker anyway. And it buys nothing here: the one thing a run waits for is the database, which every other task needs as well, so freeing the worker meanwhile frees it for nothing); Celery's retry limit as the budget (it does not see killed processes); Celery's soft time limit as the time-out (an exception raised from outside, which the embedder's adapter would catch and report as its own failure — the run would be recorded as a defect, not as too long); a dead-letter queue for exhausted tasks (a caller reads the document, not a queue — the failure belongs in `failure`, and a queue of dead tasks would be a second place holding the same fact, watched by nobody); the broker's delivery limit as the guard against a crash loop (it drops the task without anyone recording why, and it counts redeliveries the service does not — a worker that cannot start would have its tasks dropped one by one).
+Consequences: every upload ends `indexed` or `failed` for a reason its owner can read; a task changes hands only between the broker and the worker, never back; and a database outage delays indexing without failing it. In exchange, a wait blocks the worker's one process, which is harmless only while the database is the one thing waited for; the budget counts starts, not causes — three kills in a row, by rollouts or by an outage that outlasts the hard limit, fail an upload that had nothing wrong with it; a run stuck in one call is noticed only by the hard limit, three times over, before its upload fails; with the broker's limit off, a worker that cannot start redelivers its tasks without end until someone fixes it — noticed by the alarm on uploads that never finish, not by the broker; and a run that is killed leaves no log line, only the next run's `attempt`.
+
+**A-21. The worker is the application's image with another command, as one process; the broker is private and holds no secret**
+Context: the worker runs the same use cases over the same schema as the application, and has to be at the same version of both. The embedding model takes the same memory again in every process that loads it.
+Decision: one image, two commands. The worker is a second container of the application's image in the same compose project, deployed by the same rollout, with an entry point per web stack behind one Celery target — as the application has behind one ASGI target (A-16). It runs Celery's prefork pool with a single child process and takes one task at a time. The parent holds only configuration; the child builds what a run needs when it starts — the database handle, the check that its role cannot bypass row-level security, the model — and a child that cannot build them exits instead of serving. No task is run by a process that has not finished that build, so under a misconfigured worker uploads wait `pending` instead of each burning its attempts. The time Celery gives a child to start, a few seconds by default, is raised above a cold load of the model. The broker sits on the project's own network with fixed, non-secret credentials (§3.8).
+Rejected: an image of its own for the worker (a second build and a second tag, which can then disagree with the first about the schema — to save the few megabytes of a web framework the worker does not use); running tasks in the API process (A-17); several child processes from the start (each loads the model again, for a throughput nothing has asked for yet — E-3); a pool that runs tasks in the worker's main process (the hard time limit is the pool's to enforce, and such a pool cannot kill a run without killing the worker); a broker password in Secrets Manager (a resource per environment and a rotation procedure, to guard identifiers that are reachable only from where the database password already is).
+Consequences: the two containers are always the same build, and there is one repository and one set of dependencies. In exchange, the queue outlives a rollout — a task queued by one release is run by the next — so the task's name and its values change compatibly, as a schema does; the instance holds the model twice; uploads are indexed one at a time, so a large document delays those queued behind it; a rollout cuts a run in progress; and nothing but the alarm on uploads that never finish tells that the worker is down — the health route and the smoke check are the application's.
