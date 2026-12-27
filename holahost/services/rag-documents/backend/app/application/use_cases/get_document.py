@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 from application.dto.documents import DocumentView, GetDocumentCmd
 from application.exceptions import NotFoundError
 from application.ports.owner_scope import OwnerScope
@@ -13,13 +11,15 @@ from domain.value_objects.document_id import DocumentId
 from domain.value_objects.owner_subject import OwnerSubject
 
 
-@dataclass
 class GetDocumentUseCase:
     """Read a document's metadata. No file or chunk text is ever returned."""
 
-    documents_repo: DocumentsRepo
-    owner_scope: OwnerScope
-    uow: UnitOfWork
+    def __init__(
+        self, *, documents_repo: DocumentsRepo, owner_scope: OwnerScope, uow: UnitOfWork
+    ) -> None:
+        self.documents_repo = documents_repo
+        self.owner_scope = owner_scope
+        self.uow = uow
 
     def execute(self, cmd: GetDocumentCmd) -> DocumentView:
         """Read the document's current view.
@@ -37,8 +37,10 @@ class GetDocumentUseCase:
         :raises IntegrityError: conscious pass-through.
         """
         owner = OwnerSubject(cmd.owner)
-        # No lock: same staleness-accepted trade-off as search. Still runs inside a
-        # transaction — every DocumentsRepo call does, uow is the sole boundary.
+        # No lock: one read, so one snapshot, with nothing to disagree with (README, "READ
+        # COMMITTED is enough"). A second read here would need the lock, or the trade-off
+        # search accepts. Still runs inside a transaction — every DocumentsRepo call does,
+        # uow is the sole boundary.
         with self.uow:
             self.owner_scope.bind(owner)
             document = self.documents_repo.get(DocumentId.from_str(cmd.document_id))

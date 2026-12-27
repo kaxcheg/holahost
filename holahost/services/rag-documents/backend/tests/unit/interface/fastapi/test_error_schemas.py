@@ -15,6 +15,8 @@ platform errors it publishes, since which of them appear in its schema is its de
 
 from __future__ import annotations
 
+from typing import get_args
+
 import pytest
 from holahost_fastapi.error_schemas import (
     InvalidPayloadErrorBody,
@@ -31,16 +33,26 @@ from holahost_http import (
 from pydantic import BaseModel
 
 from application.exceptions import (
+    UPLOAD_FAILURES,
+    DocumentNotReadyError,
     DocumentParseError,
     EmptyDocumentError,
+    IndexingAttemptsExhaustedError,
+    IndexingTimedOutError,
+    IndexingUnavailableError,
     ParsedTextTooLargeError,
     TooManyChunksError,
     UnsupportedMediaTypeError,
     UploadTooLargeError,
 )
 from interface.fastapi.error_schemas import (
+    UPLOAD_FAILURE_MODELS,
+    DocumentNotReadyErrorBody,
     DocumentParseErrorBody,
     EmptyDocumentErrorBody,
+    IndexingAttemptsExhaustedErrorBody,
+    IndexingTimedOutErrorBody,
+    IndexingUnavailableErrorBody,
     ParsedTextTooLargeErrorBody,
     TooManyChunksErrorBody,
     UnsupportedMediaTypeErrorBody,
@@ -57,18 +69,31 @@ _PUBLISHED: list[tuple[PlatformError, type[BaseModel]]] = [
     (InvalidPayloadError(field="query"), InvalidPayloadErrorBody),
     (MalformedRequestError(), MalformedRequestErrorBody),
     (UploadTooLargeError(limit=1, actual=2), UploadTooLargeErrorBody),
-    (ParsedTextTooLargeError(limit=1, actual=2), ParsedTextTooLargeErrorBody),
-    (EmptyDocumentError(min_chars=200), EmptyDocumentErrorBody),
-    (DocumentParseError(), DocumentParseErrorBody),
-    (TooManyChunksError(limit=500, actual=501), TooManyChunksErrorBody),
     (NotFoundError(), NotFoundErrorBody),
+    (DocumentNotReadyError(status="pending"), DocumentNotReadyErrorBody),
+    (IndexingUnavailableError(), IndexingUnavailableErrorBody),
 ]
 """Only the errors this service answers with. `401`/`503`, `429` and the transport `413`
 come from the shared edge and are the platform's contract, identical behind every
 service — this document does not restate them (see `error_schemas`)."""
 
 
-@pytest.mark.parametrize(("error", "model"), _PUBLISHED, ids=lambda x: getattr(x, "__name__", ""))
+# The second half of the contract: what an accepted upload can end `failed` with, published
+# as the variants of the document's `failure` — the same identity and the same `details`
+# whether it arrives in an error envelope or there.
+_FAILURES: list[tuple[PlatformError, type[BaseModel]]] = [
+    (DocumentParseError(), DocumentParseErrorBody),
+    (EmptyDocumentError(min_chars=200), EmptyDocumentErrorBody),
+    (ParsedTextTooLargeError(limit=1, actual=2), ParsedTextTooLargeErrorBody),
+    (TooManyChunksError(limit=500, actual=501), TooManyChunksErrorBody),
+    (IndexingTimedOutError(limit_seconds=600), IndexingTimedOutErrorBody),
+    (IndexingAttemptsExhaustedError(attempts=3), IndexingAttemptsExhaustedErrorBody),
+]
+
+
+@pytest.mark.parametrize(
+    ("error", "model"), _PUBLISHED + _FAILURES, ids=lambda x: getattr(x, "__name__", "")
+)
 class TestEachPublishedErrorMatchesItsModel:
     def test_the_published_half_of_the_envelope_validates(
         self, error: PlatformError, model: type[BaseModel]
@@ -97,3 +122,14 @@ def test_every_error_in_the_contract_has_a_model() -> None:
     missing from the published schema."""
     covered = {type(error) for error, _ in _PUBLISHED}
     assert set(ERROR_CONTRACT) <= covered
+
+
+def test_every_failure_of_an_upload_has_a_model() -> None:
+    """`UPLOAD_FAILURES` is what the worker may record; nothing in it may be missing from
+    the published variants of `failure` — and nothing published may be outside it, but
+    `InternalError`."""
+    assert {type(error) for error, _ in _FAILURES} == set(UPLOAD_FAILURES)
+    published = {
+        get_args(model.model_fields["code"].annotation)[0] for model in UPLOAD_FAILURE_MODELS
+    }
+    assert published == {cls.__name__ for cls in UPLOAD_FAILURES} | {"InternalError"}

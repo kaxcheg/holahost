@@ -16,18 +16,19 @@ from holahost_auth import TokenContext
 from holahost_fastapi import bearer_scheme, current_token
 
 from application.ports.embedding import EmbeddingModel
-from application.ports.ingestion import FileParser, TextChunker
 from application.ports.owner_scope import OwnerScope
+from application.ports.queue import IndexingQueue
 from application.ports.repos import DocumentsRepo
+from application.ports.sources import DocumentSources
 from application.ports.uow import UnitOfWork
 from application.ports.vector import VectorSearch
 from config.settings import Settings
 from interface.fastapi.dependencies import (
-    get_chunker,
+    get_document_sources,
     get_documents_repo,
     get_embedding_model,
+    get_indexing_queue,
     get_owner_scope,
-    get_parser,
     get_settings,
     get_uow,
     get_vector_search,
@@ -60,13 +61,13 @@ router = APIRouter(prefix="/documents", tags=["documents"], dependencies=[Securi
 
 
 def _read_upload(file: UploadFile) -> bytes:
-    """Read the whole upload, then release the parser's own copy of it.
+    """Read the whole upload, then release the multipart parser's own copy of it.
 
     Sync read — endpoints stay sync `def`, so `file.file` is the way in.
 
-    The release is about *when*: `FileParser` takes `bytes`, so the copy is unavoidable,
-    but FastAPI's form cleanup closes the spool only after the handler returns — on the
-    far side of parsing, chunking, embedding and the write. Until then a descriptor and
+    The release is about *when*: the file is stored as `bytes`, so the copy is
+    unavoidable, but FastAPI's form cleanup closes the spool only after the handler
+    returns — on the far side of the write and the publish. Until then a descriptor and
     its blocks are pinned per in-flight upload for nothing.
 
     Safe to close early: nothing downstream touches `file.file` again, and the cleanup's
@@ -77,18 +78,19 @@ def _read_upload(file: UploadFile) -> bytes:
     return content
 
 
-@router.post("", status_code=201, response_model=DocumentResponse, responses=INGEST_RESPONSES)
+# 202, not 201 and 200: the upload is accepted and stored, its indexing has not happened
+# yet. The caller reads the document until its `status` is `indexed` or `failed`.
+@router.post("", status_code=202, response_model=DocumentResponse, responses=INGEST_RESPONSES)
 def create_document(
     request: Request,
     file: Annotated[UploadFile, File()],
     name: Annotated[str, Form()],
     token: Annotated[TokenContext, Depends(current_token)],
     documents_repo: Annotated[DocumentsRepo, Depends(get_documents_repo)],
+    document_sources: Annotated[DocumentSources, Depends(get_document_sources)],
+    indexing_queue: Annotated[IndexingQueue, Depends(get_indexing_queue)],
     owner_scope: Annotated[OwnerScope, Depends(get_owner_scope)],
     uow: Annotated[UnitOfWork, Depends(get_uow)],
-    parser: Annotated[FileParser, Depends(get_parser)],
-    chunker: Annotated[TextChunker, Depends(get_chunker)],
-    embedder: Annotated[EmbeddingModel, Depends(get_embedding_model)],
 ) -> DocumentResponse:
     view = operations.create_document(
         request.scope,
@@ -96,28 +98,28 @@ def create_document(
         content=_read_upload(file),
         filename=file.filename,
         name=name,
-        parser=parser,
-        chunker=chunker,
-        embedder=embedder,
         documents_repo=documents_repo,
+        document_sources=document_sources,
+        indexing_queue=indexing_queue,
         owner_scope=owner_scope,
         uow=uow,
     )
     return DocumentResponse.from_view(view)
 
 
-@router.put("/{document_id}", response_model=DocumentResponse, responses=REPLACE_RESPONSES)
+@router.put(
+    "/{document_id}", status_code=202, response_model=DocumentResponse, responses=REPLACE_RESPONSES
+)
 def replace_document(
     request: Request,
     document_id: uuid.UUID,
     file: Annotated[UploadFile, File()],
     token: Annotated[TokenContext, Depends(current_token)],
     documents_repo: Annotated[DocumentsRepo, Depends(get_documents_repo)],
+    document_sources: Annotated[DocumentSources, Depends(get_document_sources)],
+    indexing_queue: Annotated[IndexingQueue, Depends(get_indexing_queue)],
     owner_scope: Annotated[OwnerScope, Depends(get_owner_scope)],
     uow: Annotated[UnitOfWork, Depends(get_uow)],
-    parser: Annotated[FileParser, Depends(get_parser)],
-    chunker: Annotated[TextChunker, Depends(get_chunker)],
-    embedder: Annotated[EmbeddingModel, Depends(get_embedding_model)],
     name: Annotated[str | None, Form()] = None,
 ) -> DocumentResponse:
     view = operations.replace_document(
@@ -127,10 +129,9 @@ def replace_document(
         content=_read_upload(file),
         filename=file.filename,
         name=name,
-        parser=parser,
-        chunker=chunker,
-        embedder=embedder,
         documents_repo=documents_repo,
+        document_sources=document_sources,
+        indexing_queue=indexing_queue,
         owner_scope=owner_scope,
         uow=uow,
     )

@@ -11,6 +11,15 @@ name: rag-documents
 # context does not even exist, and keeping dev on the same footing means `PYTHON_VERSION` need not
 # appear here at all — Compose interpolates `${VAR}` eagerly for the whole file, so any variable
 # mentioned must be resolvable on every invocation, build or not.
+#
+# The task queue's broker is this project's own container, and its credentials are fixed and
+# not secret (spec §3.8, "The task queue"): a message holds identifiers only, and nothing can
+# reach the broker that is not already inside one of these containers, where the database
+# password is. So the broker's account and the URL the application and the worker connect
+# with are written here, side by side, once — not in the per-environment `.env`, where two
+# copies would have to agree by hand.
+x-broker-url: &broker-url amqp://rag_documents:rag_documents@rabbitmq:5672//
+
 services:
   postgres:
     image: pgvector/pgvector:pg16
@@ -79,6 +88,8 @@ services:
     # agreeing by construction because each infra/envs/<x>/.env carries `ENV=<x>`.
     image: ${IMAGE:?requires env var IMAGE — which image to run}
     env_file: ["infra/envs/${ENV:?requires env var ENV — selects which infra/envs/<env>/.env to load}/.env"]
+    environment:
+      BROKER_URL: *broker-url
     networks: [backbone, default]
     volumes:
       # The target must equal EMBEDDING_CACHE_DIR from the same .env, which is where the app reads
@@ -116,8 +127,79 @@ services:
         awslogs-region: ${AWS_REGION}
         awslogs-group: /holahost/${ENV}/rag-documents
         awslogs-stream-prefix: api
+    # Postgres only. The application does not wait for the broker: while it is away an upload
+    # answers `503 IndexingUnavailableError` and everything else works.
     depends_on:
       postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # The task queue (spec A-18): one durable quorum queue, declared by the application and the
+  # worker themselves (`infrastructure/queue/celery_app.py`). The official image, pinned.
+  rabbitmq:
+    image: rabbitmq:4.1
+    # Fixed: RabbitMQ keeps its data under its node's name, `rabbit@<hostname>`, so a container
+    # recreated under another hostname would start empty beside the old data — and the queued
+    # tasks with it.
+    hostname: rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: rag_documents
+      RABBITMQ_DEFAULT_PASS: rag_documents
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    # The project's own network only, never `backbone`, and no port published: nothing outside
+    # this project publishes to the queue or reads from it.
+    networks: [default]
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+    restart: unless-stopped
+
+  # The worker (spec A-21): the application's image with another command — one process, one
+  # task at a time. `scripts.worker` picks the stack the image was built for, as
+  # `scripts.asgi` does for the application.
+  worker:
+    image: ${IMAGE:?requires env var IMAGE — which image to run}
+    env_file: ["infra/envs/${ENV:?requires env var ENV — selects which infra/envs/<env>/.env to load}/.env"]
+    environment:
+      BROKER_URL: *broker-url
+    command:
+      - python
+      - -m
+      - celery
+      - -A
+      - scripts.worker
+      - worker
+      - --pool=prefork
+      - --concurrency=1
+      - --queues=indexing
+      - --without-gossip
+      - --without-mingle
+      - --without-heartbeat
+      - --loglevel=WARNING
+    networks: [default]
+    volumes:
+      # The same cache as the application's: the worker loads the same model.
+      - model-cache:${EMBEDDING_CACHE_DIR:?requires env var EMBEDDING_CACHE_DIR — the model-cache volume's mount path}
+    # The image's health check asks the HTTP route, which the worker does not serve. Nothing
+    # here says whether the worker is alive: the alarm on uploads that never finish does.
+    healthcheck:
+      disable: true
+    # Long enough for a short run to finish; a long one is cut, delivered again, and costs
+    # its upload one attempt.
+    stop_grace_period: 60s
+    logging:
+      driver: awslogs
+      options:
+        awslogs-region: ${AWS_REGION}
+        awslogs-group: /holahost/${ENV}/rag-documents
+        awslogs-stream-prefix: worker
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
         condition: service_healthy
     restart: unless-stopped
 
@@ -128,3 +210,4 @@ networks:
 volumes:
   pgdata:
   model-cache:
+  rabbitmq-data:

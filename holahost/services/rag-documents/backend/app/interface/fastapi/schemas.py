@@ -3,32 +3,65 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from application.dto.documents import DocumentView
 from application.dto.search import SearchResult
+from domain.value_objects.document_status import DocumentStatus
+from interface.fastapi.error_schemas import UploadFailure
 
 
 class DocumentResponse(BaseModel):
-    """The one document representation shared by create, replace, and read."""
+    """The one document representation shared by create, replace, and read.
+
+    It says two things, and a caller must not read one as the other: `status` and
+    `failure` are about the last upload; `mime_type`, `chunk_count` and `updated_at` about
+    the content a search serves.
+    """
 
     document_id: str
     name: str
-    mime_type: str
-    chunk_count: int
+    mime_type: str = Field(
+        description="The format of the content a search serves; until something is "
+        "indexed, the first upload's."
+    )
+    chunk_count: int = Field(
+        description="The chunks a search serves. 0 until the first upload is indexed."
+    )
+    # The domain's members rather than their values written again: published as the same
+    # inline `enum` of strings, and a member renamed in the domain fails the type check here.
+    # Not `DocumentStatus` itself, which would publish the domain's docstring as a component.
+    status: Literal[DocumentStatus.PENDING, DocumentStatus.INDEXED, DocumentStatus.FAILED] = Field(
+        description="The last upload's. `pending`: read the document again, no more often "
+        "than every 1 s doubling to 10 s, until it is `indexed` or `failed`."
+    )
+    failure: UploadFailure | None = Field(
+        description="Why the last upload failed: `null` unless `status` is `failed`."
+    )
     created_at: datetime
-    updated_at: datetime
+    updated_at: datetime = Field(
+        description="The last time the served content was swapped or the name changed."
+    )
 
     @classmethod
     def from_view(cls, view: DocumentView) -> DocumentResponse:
-        return cls(
-            document_id=view.document_id,
-            name=view.name,
-            mime_type=view.mime_type,
-            chunk_count=view.chunk_count,
-            created_at=view.created_at,
-            updated_at=view.updated_at,
+        return cls.model_validate(
+            {
+                "document_id": view.document_id,
+                "name": view.name,
+                "mime_type": view.mime_type,
+                "chunk_count": view.chunk_count,
+                "status": view.status,
+                "failure": (
+                    {"code": view.failure.code, "details": view.failure.details}
+                    if view.failure is not None
+                    else None
+                ),
+                "created_at": view.created_at,
+                "updated_at": view.updated_at,
+            }
         )
 
 

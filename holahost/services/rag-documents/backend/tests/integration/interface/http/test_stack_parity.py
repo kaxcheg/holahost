@@ -21,6 +21,8 @@ from typing import Any
 import pytest
 from holahost_http.testing import AsgiClient
 from httpx import Response
+from tests._support.worker import DrainedQueue, Stack
+from tests.integration.interface.http.conftest import storage_of
 
 pytestmark = pytest.mark.integration
 
@@ -71,20 +73,6 @@ _REFUSALS: list[tuple[str, int, str, str, dict[str, Any]]] = [
             "files": {"file": ("blob.bin", b"\x00\xff\xfe\x00binary", "application/octet-stream")},
             "data": {"name": "Blob"},
         },
-    ),
-    (
-        "a file with too little text",
-        422,
-        "POST",
-        _DOCUMENTS,
-        {"files": {"file": ("short.txt", b"too short", "text/plain")}, "data": {"name": "Short"}},
-    ),
-    (
-        "an empty file",
-        422,
-        "POST",
-        _DOCUMENTS,
-        {"files": {"file": ("empty.txt", b"", "text/plain")}, "data": {"name": "Empty"}},
     ),
     (
         "a replace of a document that does not exist",
@@ -175,15 +163,17 @@ class TestRefusalsAreAnsweredAlike:
 
 
 class TestOneDatabaseTwoStacks:
-    """What one stack stores the other serves — in the same words."""
+    """What one stack stores the other serves — in the same words — and what one stack's
+    application accepted, the other stack's worker indexes."""
 
     @pytest.mark.parametrize(("writer", "reader"), [("fastapi", "django"), ("django", "fastapi")])
     def test_a_document_is_the_same_document_through_either_stack(
         self,
         request: pytest.FixtureRequest,
         auth_headers: dict[str, str],
-        writer: str,
-        reader: str,
+        shared_indexing: DrainedQueue,
+        writer: Stack,
+        reader: Stack,
     ) -> None:
         writing: AsgiClient = request.getfixturevalue(f"{writer}_client")
         reading: AsgiClient = request.getfixturevalue(f"{reader}_client")
@@ -191,13 +181,17 @@ class TestOneDatabaseTwoStacks:
         created = writing.post(
             _DOCUMENTS, files=_TEXT_FILE, data={"name": "Guidebook"}, headers=auth_headers
         )
-        assert created.status_code == 201, created.text
-        document = created.json()
-        url = f"{_DOCUMENTS}/{document['document_id']}"
-
+        assert created.status_code == 202, created.text
+        url = f"{_DOCUMENTS}/{created.json()['document_id']}"
         # Field for field, timestamps included: both stacks spell a datetime the same way.
+        assert _answer(reading.get(url, headers=auth_headers)) == (200, created.json())
+
+        # Indexed by the worker of the stack that did not accept it.
+        shared_indexing.drain(storage_of(reader))
+
+        document = writing.get(url, headers=auth_headers).json()
+        assert document["status"] == "indexed"
         assert _answer(reading.get(url, headers=auth_headers)) == (200, document)
-        assert _answer(writing.get(url, headers=auth_headers)) == (200, document)
 
         # One search, asked of both: the same chunks with the same scores, since both
         # run the same query against the same rows.
@@ -215,20 +209,54 @@ class TestOneDatabaseTwoStacks:
             data={"name": "Renamed"},
             headers=auth_headers,
         )
-        assert replaced.status_code == 200, replaced.text
+        assert replaced.status_code == 202, replaced.text
         assert replaced.json()["name"] == "Renamed"
-        assert replaced.json()["mime_type"] == "text/markdown"
         assert replaced.json()["created_at"] == document["created_at"]
         assert _answer(writing.get(url, headers=auth_headers)) == (200, replaced.json())
 
+        shared_indexing.drain(storage_of(writer))
+
+        assert writing.get(url, headers=auth_headers).json()["mime_type"] == "text/markdown"
         assert _answer(reading.delete(url, headers=auth_headers)) == (204, None)
         assert writing.get(url, headers=auth_headers).status_code == 404
+
+    def test_a_refused_upload_reads_alike_through_either_stack(
+        self,
+        fastapi_client: AsgiClient,
+        django_client: AsgiClient,
+        auth_headers: dict[str, str],
+        shared_indexing: DrainedQueue,
+    ) -> None:
+        """The second half of the contract — a refusal the worker found, in `failure` —
+        spelled the same by both."""
+        created = fastapi_client.post(
+            _DOCUMENTS,
+            files={"file": ("short.txt", b"too short", "text/plain")},
+            data={"name": "Short"},
+            headers=auth_headers,
+        )
+        assert created.status_code == 202, created.text
+        url = f"{_DOCUMENTS}/{created.json()['document_id']}"
+
+        shared_indexing.drain(storage_of("django"))
+
+        from_fastapi = fastapi_client.get(url, headers=auth_headers)
+        assert from_fastapi.json()["failure"] == {
+            "code": "EmptyDocumentError",
+            "details": {"min_chars": 200},
+        }
+        assert _answer(django_client.get(url, headers=auth_headers)) == _answer(from_fastapi)
+        query = {"query": "check-in"}
+        assert _answer(
+            django_client.post(f"{url}/search", json=query, headers=auth_headers)
+        ) == _answer(fastapi_client.post(f"{url}/search", json=query, headers=auth_headers))
 
     def test_another_subject_s_document_is_absent_through_either_stack(
         self,
         fastapi_client: AsgiClient,
         django_client: AsgiClient,
         auth_headers: dict[str, str],
+        shared_indexing: DrainedQueue,
         make_token: Any,
     ) -> None:
         """Isolation is the database's, so it holds across stacks too: what one subject
@@ -236,7 +264,7 @@ class TestOneDatabaseTwoStacks:
         created = fastapi_client.post(
             _DOCUMENTS, files=_TEXT_FILE, data={"name": "Private"}, headers=auth_headers
         )
-        assert created.status_code == 201, created.text
+        assert created.status_code == 202, created.text
         url = f"{_DOCUMENTS}/{created.json()['document_id']}"
         strangers_token = make_token(sub=f"user-{uuid.uuid4().hex}", client_id="cli-1")
         stranger = {

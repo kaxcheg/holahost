@@ -17,7 +17,7 @@ from holahost_http import ASGIApp
 
 from config.logging import configure_logging, log_event
 from interface.django.app import configure_django, create_app
-from interface.http.singletons import get_settings
+from interface.singletons import get_settings
 from scripts.startup import fetch_password_if_needed, load_embedding_model
 
 

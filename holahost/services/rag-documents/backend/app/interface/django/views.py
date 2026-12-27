@@ -57,12 +57,12 @@ def _document_id(raw: str) -> str:
 
 
 def _read_upload(file: UploadedFile) -> bytes:
-    """Read the whole upload, then release the parser's own copy of it.
+    """Read the whole upload, then release the request's own copy of it.
 
-    The release is about *when*: `FileParser` takes `bytes`, so the copy is unavoidable,
-    but Django closes an uploaded file only when the request ends — on the far side of
-    parsing, chunking, embedding and the write. Until then a descriptor, and for a larger
-    upload a temporary file on disk, is pinned per in-flight request for nothing.
+    The release is about *when*: the file is stored as `bytes`, so the copy is
+    unavoidable, but Django closes an uploaded file only when the request ends — on the far
+    side of the write and the publish. Until then a descriptor, and for a larger upload a
+    temporary file on disk, is pinned per in-flight request for nothing.
 
     Safe to close early: nothing downstream touches the file again, and the request's own
     close is a no-op on an already-closed one.
@@ -84,20 +84,21 @@ class DocumentsView(APIView):
         upload = cast(UploadedFile, form.validated_data["file"])
 
         uow = dependencies.get_uow()
+        scope = edge_scope(request)
         view = operations.create_document(
-            edge_scope(request),
+            scope,
             current_token(request),
             content=_read_upload(upload),
             filename=upload.name,
             name=form.validated_data["name"],
-            parser=dependencies.get_parser(),
-            chunker=dependencies.get_chunker(),
-            embedder=dependencies.get_embedding_model(),
             documents_repo=dependencies.get_documents_repo(),
+            document_sources=dependencies.get_document_sources(),
+            indexing_queue=dependencies.get_indexing_queue(scope),
             owner_scope=dependencies.get_owner_scope(uow),
             uow=uow,
         )
-        return Response(DocumentSerializer(view).data, status=201)
+        # 202: the upload is accepted and stored, its indexing has not happened yet.
+        return Response(DocumentSerializer(view).data, status=202)
 
 
 class DocumentView(APIView):
@@ -127,21 +128,21 @@ class DocumentView(APIView):
         upload = cast(UploadedFile, form.validated_data["file"])
 
         uow = dependencies.get_uow()
+        scope = edge_scope(request)
         view = operations.replace_document(
-            edge_scope(request),
+            scope,
             current_token(request),
             document_id=canonical_id,
             content=_read_upload(upload),
             filename=upload.name,
             name=form.validated_data.get("name"),
-            parser=dependencies.get_parser(),
-            chunker=dependencies.get_chunker(),
-            embedder=dependencies.get_embedding_model(),
             documents_repo=dependencies.get_documents_repo(),
+            document_sources=dependencies.get_document_sources(),
+            indexing_queue=dependencies.get_indexing_queue(scope),
             owner_scope=dependencies.get_owner_scope(uow),
             uow=uow,
         )
-        return Response(DocumentSerializer(view).data)
+        return Response(DocumentSerializer(view).data, status=202)
 
     def delete(self, request: Request, document_id: str) -> Response:
         uow = dependencies.get_uow()

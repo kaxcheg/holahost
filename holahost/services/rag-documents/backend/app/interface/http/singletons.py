@@ -1,63 +1,32 @@
-"""The process-wide objects both web stacks are composed from.
+"""The process-wide objects only the application (`api`) is composed from, whichever web
+stack serves it: the rate limiter's counters, the publisher of tasks, the authentication
+config. What the worker takes from the process too — the settings, the model, the parser,
+the chunker — is `interface/singletons.py`.
 
-`@lru_cache` getters are true process-wide singletons and must not be rebuilt per request:
-the embedding model, the rate limiter's counters, the validated settings. None of them
-knows which stack serves the request — nothing here imports FastAPI, Django or a database
-driver — so each stack's own composition (`interface/fastapi/dependencies.py` over
-SQLAlchemy, `interface/django/dependencies.py` over Django ORM) adds only what is its own:
-the unit of work and the storage adapters.
-
-One set of getters rather than one per stack, so that "the embedding model" is the same
-object whichever stack asks: the startup code loads it once, and the health route of the
-stack that is serving finds it loaded.
+None of them knows which stack serves the request — nothing here imports FastAPI, Django or
+a database driver — so each stack's own composition (`interface/fastapi/dependencies.py`
+over SQLAlchemy, `interface/django/dependencies.py` over Django ORM) adds only what is its
+own: the unit of work and the storage adapters.
 """
 
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import cast
 
+from celery import Celery
 from holahost_auth import AuthConfig
-from holahost_http import InMemoryRateLimiter, RateLimiter
+from holahost_http import InMemoryRateLimiter, RateLimiter, Scope, request_state
 
-from application.ports.embedding import EmbeddingModel
-from application.ports.ingestion import FileParser, TextChunker
-from config.settings import Settings
-from infrastructure.embedding.fastembed_embedding_model import FastembedEmbeddingModel
-from infrastructure.ingestion.composite_file_parser import CompositeFileParser
-from infrastructure.ingestion.recursive_text_chunker import RecursiveTextChunker
-from interface.http.edge import INGEST_BUCKET, RATE_LIMIT_WINDOW_SECONDS, READ_BUCKET
-
-
-@lru_cache
-def get_settings() -> Settings:
-    return Settings.from_env()
-
-
-@lru_cache
-def get_embedding_model() -> EmbeddingModel:
-    settings = get_settings()
-    return FastembedEmbeddingModel(settings.embedding_model, settings.embedding_cache_dir)
-
-
-@lru_cache
-def get_parser() -> FileParser:
-    return CompositeFileParser()
-
-
-@lru_cache
-def get_chunker() -> TextChunker:
-    settings = get_settings()
-    # cast, not assert: get_embedding_model() only ever constructs FastembedEmbeddingModel
-    # (the sole EmbeddingModel implementation); count_tokens/max_input_tokens are its own
-    # extra methods, deliberately not part of the EmbeddingModel Protocol.
-    model = cast(FastembedEmbeddingModel, get_embedding_model())
-    return RecursiveTextChunker(
-        length_function=model.count_tokens,
-        chunk_window=settings.chunk_window_tokens,
-        chunk_overlap=settings.chunk_overlap_tokens,
-        max_input_tokens=model.max_input_tokens(),
-    )
+from application.ports.queue import IndexingQueue
+from infrastructure.queue.celery_app import build_publisher_app
+from infrastructure.queue.indexing_queue import CeleryIndexingQueue
+from interface.http.edge import (
+    INGEST_BUCKET,
+    RATE_LIMIT_WINDOW_SECONDS,
+    READ_BUCKET,
+    STATUS_BUCKET,
+)
+from interface.singletons import get_settings
 
 
 @lru_cache
@@ -74,11 +43,28 @@ def get_rate_limiter() -> RateLimiter:
         cap_by_bucket={
             (INGEST_BUCKET, False): settings.rate_limit_user_ingest,
             (READ_BUCKET, False): settings.rate_limit_user_read,
+            (STATUS_BUCKET, False): settings.rate_limit_user_status,
             (INGEST_BUCKET, True): settings.rate_limit_service_ingest,
             (READ_BUCKET, True): settings.rate_limit_service_read,
+            (STATUS_BUCKET, True): settings.rate_limit_service_status,
         },
         window_seconds=RATE_LIMIT_WINDOW_SECONDS,
     )
+
+
+@lru_cache
+def get_task_app() -> Celery:
+    """The process's one Celery application, for publishing: its producer pool holds the
+    broker connections every request's publish borrows. Connects nothing until the first
+    upload — the application starts and serves with the broker away."""
+    return build_publisher_app(get_settings().broker_url)
+
+
+def indexing_queue_for(scope: Scope) -> IndexingQueue:
+    """The `IndexingQueue` for one request: built per request so the request's id rides
+    along with its task, around the process's one Celery application. Both stacks build it
+    from their request's ASGI scope, where the edge left the id."""
+    return CeleryIndexingQueue(get_task_app(), request_id=request_state(scope).get("request_id"))
 
 
 def get_auth_config() -> AuthConfig:

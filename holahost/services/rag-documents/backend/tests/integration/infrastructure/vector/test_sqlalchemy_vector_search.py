@@ -49,13 +49,15 @@ def _document(fragments: list[tuple[str, Embedding]]) -> Document:
         )
         for i, (text, embedding) in enumerate(fragments)
     ]
-    return Document.create(
+    mime_type = MimeType("application/pdf")
+    document = Document.create(
         id=document_id,
         owner=OwnerSubject(_OWNER),
         name=DocumentName("Doc.pdf"),
-        mime_type=MimeType("application/pdf"),
-        chunks=chunks,
+        mime_type=mime_type,
     )
+    document.complete(document.version, mime_type, chunks)  # indexed, with these to search
+    return document
 
 
 def test_returns_hits_above_threshold_sorted_desc(

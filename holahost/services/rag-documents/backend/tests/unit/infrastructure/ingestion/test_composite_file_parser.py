@@ -93,6 +93,16 @@ class TestCompositeFileParser:
         fragments = CompositeFileParser().parse(b"   \n  ", MimeType("text/plain"))
         assert fragments == []
 
+    def test_nul_characters_are_dropped_from_plain_text(self) -> None:
+        # Valid UTF-8, so the sniffer lets the file in; Postgres cannot store NUL in a text
+        # column, and a chunk carrying one would fail its insert on every attempt.
+        fragments = CompositeFileParser().parse(b"Check-in\x00 at 15:00", MimeType("text/plain"))
+        assert [fragment.text for fragment in fragments] == ["Check-in at 15:00"]
+
+    def test_plain_text_of_nul_and_whitespace_alone_is_blank(self) -> None:
+        fragments = CompositeFileParser().parse(b"\x00 \n\x00", MimeType("text/plain"))
+        assert fragments == []
+
     def test_invalid_utf8_raises_document_parse_error(self) -> None:
         with pytest.raises(DocumentParseError):
             CompositeFileParser().parse(b"\xff\xfe\x00", MimeType("text/plain"))

@@ -29,6 +29,16 @@ stdout carries only the result — a `document_id`, an answer's text — and `--
 exactly one JSON object, which always carries the run's `request_id`: the key that finds the run in
 both services' logs. Diagnostics go to stderr.
 
+`rag-documents` accepts an upload at once and indexes it afterwards, so `ingest`, `replace` and the
+one-shot send the file once and then read the document's status — pausing 1 s, doubling up to 10 s,
+for at most 15 minutes — until it is indexed or failed. A `document_id` that `ingest` printed can
+be asked at once. An upload the service could not index is reported under the service's own `code`
+and `details`; `ingest` deletes such a document, so it leaves nothing behind, while `replace`
+deletes nothing — the previous content is still served. A wait that runs out names the
+`document_id` and leaves the document as it is (the one-shot deletes its temporary one whatever
+happens). `ask` on a document with nothing indexed yet says so — "not indexed yet", or "could not be
+indexed" — and does not call generation.
+
 ## Configuration
 
 | Variable | Required | What |
@@ -67,10 +77,10 @@ poetry run guest-reply ask --file guidebook.pdf "What time is check-in?"
 | `5` | no relevant context — the search came back empty and generation was never called |
 | `6` | refused by a limit — a rate limit not worth waiting out, or the token budget |
 | `7` | the LLM provider is unavailable |
-| `8` | a service was unreachable, timed out, or could not validate tokens (`503`) |
-| `9` | a service answered outside its contract |
+| `8` | a service was unreachable, timed out, or answered `503` — it could not validate tokens, or could not queue an upload (nothing was stored; try again); or an upload was still not indexed after 15 minutes (`IndexingNotFinishedError`) |
+| `9` | a service answered outside its contract — or failed to index an upload through its own fault (`InternalError`, `IndexingAttemptsExhaustedError`) |
 | `10` | the token was refused (`401`) — mint a new one |
-| `11` | a service refused the request itself — the file, the message, the model alias |
+| `11` | a service refused the request itself — the file, the message, the model alias, a document not indexed yet; or refused an accepted upload's file when indexing it |
 
 Code `5` is deliberately distinct from `0`: "no answer, because the document has nothing to say" is
 not success, and a script calling the tool has to tell them apart without parsing prose. An error
@@ -79,4 +89,6 @@ carries them as they came.
 
 A `429` from the rate limiter is waited out when `Retry-After` is at most a minute, up to three
 times; a longer wait, or a spent budget, is reported at once with how long to wait. Nothing else is
-retried: the services retry upstream themselves.
+retried: the services retry upstream themselves. Reading an upload's status until it is final is
+not a retry — nothing failed, and the file is not sent again. An answer is waited for 10 s, a
+generation's 35 s: no call waits for an indexing.

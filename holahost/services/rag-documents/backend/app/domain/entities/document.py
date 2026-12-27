@@ -9,6 +9,8 @@ from domain.entities.chunk import Chunk
 from domain.exceptions import ChunkCountExceededError, DomainValidationError
 from domain.value_objects.document_id import DocumentId
 from domain.value_objects.document_name import DocumentName
+from domain.value_objects.document_status import DocumentStatus
+from domain.value_objects.indexing_failure import IndexingFailure
 from domain.value_objects.mime_type import MimeType
 from domain.value_objects.owner_subject import OwnerSubject
 
@@ -17,26 +19,38 @@ MAX_CHUNKS_PER_DOCUMENT = 500
 
 @dataclass(eq=False)
 class Document:
-    """An indexed document — the aggregate root for its `Chunk`s: a chunk is never
-    created, replaced, or removed except through `create`/`replace_content` here,
-    which is where "chunks belong to this document" and "at least one chunk" are
-    enforced. `Chunk` itself has no repository, no update, and dies with its document.
+    """A document — the aggregate root for its `Chunk`s: a chunk is never created,
+    replaced, or removed except through `complete` here, which is where "chunks belong
+    to this document" and "at least one chunk" are enforced. `Chunk` itself has no
+    repository, no update, and dies with its document.
 
-    Mutable — `name` changes on rename, `mime_type`/`chunk_count` on content
-    replacement, `updated_at` with either. `owner` is fixed at creation; transferring
-    ownership is out of scope. Equality and hashing are by `id`, which is what
-    `eq=False` plus the hand-written `__eq__`/`__hash__` below achieve.
+    The fields say two different things, and must not be read as one:
+
+    - `status`, `failure`, `version` and `attempts` describe the **last upload**;
+    - `mime_type`, `chunk_count` and `chunks` describe **what a search serves** — the
+      last upload that was indexed. A pending or failed upload does not touch them.
+
+    `owner` is fixed at creation; transferring ownership is out of scope. Equality and
+    hashing are by `id`, which is what `eq=False` plus the hand-written
+    `__eq__`/`__hash__` below achieve.
 
     :param id: Self-generated identifier.
     :param owner: Immutable after creation.
-    :param name: The only field a rename touches directly.
-    :param mime_type: The source file's format.
-    :param chunk_count: 1..MAX_CHUNKS_PER_DOCUMENT — persisted independently of
-        `chunks` so it is available without loading them (`from_repo` never does).
+    :param name: A label: `submit` changes it at once, whatever becomes of the upload.
+    :param mime_type: The format of the served content; until something is indexed, the
+        format of the first upload.
+    :param chunk_count: 0..MAX_CHUNKS_PER_DOCUMENT, 0 only until the first upload is
+        indexed — persisted independently of `chunks` so it is available without
+        loading them (`from_repo` never does).
+    :param status: The state of the last upload.
+    :param failure: Why the last upload failed; set if and only if `status` is `FAILED`.
+    :param version: The number of the last upload: 1 at creation, +1 per `submit`.
+    :param attempts: How many times the indexing of the last upload has started.
     :param created_at: UTC, aware, set once at creation.
-    :param updated_at: UTC, aware; >= created_at.
-    :param chunks: The document's current chunks, or `None` when not loaded — only
-        `create`/`replace_content` ever populate this; `from_repo` never does (no use
+    :param updated_at: UTC, aware; >= created_at. Changes on exactly two events — the
+        served content is swapped (`complete`), or the name changes (`submit`).
+    :param chunks: The chunks an upload was just indexed into, or `None` when not
+        loaded — only `complete` ever populates this; `from_repo` never does (no use
         case needs chunk contents back from a plain read, only `chunk_count`).
     """
 
@@ -45,6 +59,10 @@ class Document:
     name: DocumentName
     mime_type: MimeType
     chunk_count: int
+    status: DocumentStatus
+    failure: IndexingFailure | None
+    version: int
+    attempts: int
     created_at: datetime
     updated_at: datetime
     chunks: list[Chunk] | None = None
@@ -64,31 +82,22 @@ class Document:
         owner: OwnerSubject,
         name: DocumentName,
         mime_type: MimeType,
-        chunks: list[Chunk],
     ) -> Document:
-        """Create a new document with matching timestamps.
-
-        `id` is caller-provided: chunks need a `document_id` to exist, so the caller
-        generates the id and builds `chunks` with it before calling this.
-
-        :raises ChunkCountExceededError: more than `MAX_CHUNKS_PER_DOCUMENT` chunks —
-            the one client-facing invariant here (422 `TooManyChunksError`), which is
-            why it has a type of its own for the caller to select.
-        :raises DomainValidationError: with `field` unset — `chunks` is empty, or holds a
-            chunk belonging to another document. Both are structurally unreachable, so
-            either is an internal defect: nothing translates it, and it surfaces as 500.
-        """
-        _validate_chunks(id, chunks)
+        """Create a new document, pending its first upload: version 1, nothing served
+        yet, matching timestamps."""
         now = datetime.now(tz=UTC)
         return cls(
             id=id,
             owner=owner,
             name=name,
             mime_type=mime_type,
-            chunk_count=len(chunks),
+            chunk_count=0,
+            status=DocumentStatus.PENDING,
+            failure=None,
+            version=1,
+            attempts=0,
             created_at=now,
             updated_at=now,
-            chunks=chunks,
         )
 
     @classmethod
@@ -99,6 +108,10 @@ class Document:
         name: DocumentName,
         mime_type: MimeType,
         chunk_count: int,
+        status: DocumentStatus,
+        failure: IndexingFailure | None,
+        version: int,
+        attempts: int,
         created_at: datetime,
         updated_at: datetime,
     ) -> Document:
@@ -110,28 +123,94 @@ class Document:
             name=name,
             mime_type=mime_type,
             chunk_count=chunk_count,
+            status=status,
+            failure=failure,
+            version=version,
+            attempts=attempts,
             created_at=created_at,
             updated_at=updated_at,
         )
 
-    def rename(self, name: DocumentName) -> None:
-        """Change the document's display name and bump `updated_at`. Does not
-        touch chunks."""
-        self.name = name
-        self.updated_at = datetime.now(tz=UTC)
+    def submit(self, name: DocumentName | None = None) -> None:
+        """Open the next upload: the next version, pending, nothing attempted, no
+        failure. Valid from any state — a new upload supersedes one still pending.
 
-    def replace_content(self, mime_type: MimeType, chunks: list[Chunk]) -> None:
-        """Replace the document's content — new mime type and the full new chunk
-        set — and bump `updated_at`.
-
-        :raises ChunkCountExceededError: see `create`.
-        :raises DomainValidationError: see `create` — the two unset-`field` ones.
+        What a search serves is not touched: it changes when this upload is indexed
+        (`complete`), and stays as it is if the upload fails. A `name` that differs from
+        the current one renames the document at once and bumps `updated_at`; accepting
+        an upload does not by itself.
         """
+        self.version += 1
+        self.status = DocumentStatus.PENDING
+        self.attempts = 0
+        self.failure = None
+        if name is not None and name != self.name:
+            self.name = name
+            self._touch()
+
+    # `start_attempt`, `complete` and `fail` are each told which upload they are for: the
+    # run that calls them read the document in a transaction of its own, and may be
+    # holding a task a newer upload superseded. Its check comes first and skips quietly;
+    # these refuse loudly what a forgotten check would let through.
+
+    def start_attempt(self, version: int) -> None:
+        """Count one start of the indexing of upload `version`.
+
+        :raises DomainValidationError: with `field` unset — `version` is not the last
+            upload, or the upload is not pending.
+        """
+        self._require_pending("start_attempt", version)
+        self.attempts += 1
+
+    def complete(self, version: int, mime_type: MimeType, chunks: list[Chunk]) -> None:
+        """Upload `version` was indexed: its format and its full chunk set become what a
+        search serves, and `updated_at` is bumped.
+
+        :raises ChunkCountExceededError: more than `MAX_CHUNKS_PER_DOCUMENT` chunks — the
+            one invariant here that is the owner's to fix (`TooManyChunksError`), which is
+            why it has a type of its own for the caller to select.
+        :raises DomainValidationError: with `field` unset — `version` is not the last
+            upload, the upload is not pending, `chunks` is empty, or holds a chunk
+            belonging to another document. Each is structurally unreachable, so each is an
+            internal defect.
+        """
+        self._require_pending("complete", version)
         _validate_chunks(self.id, chunks)
+        self.status = DocumentStatus.INDEXED
         self.mime_type = mime_type
         self.chunk_count = len(chunks)
         self.chunks = chunks
-        self.updated_at = datetime.now(tz=UTC)
+        self._touch()
+
+    def fail(self, version: int, failure: IndexingFailure) -> None:
+        """Upload `version` could not be indexed. What a search serves is not touched.
+
+        :raises DomainValidationError: with `field` unset — `version` is not the last
+            upload, or the upload is not pending.
+        """
+        self._require_pending("fail", version)
+        self.status = DocumentStatus.FAILED
+        self.failure = failure
+
+    def _touch(self) -> None:
+        """Stamp `updated_at` with now — but never earlier than it already is.
+
+        The previous stamp may come from another process's clock, or from this one's
+        before it stepped back; `updated_at >= created_at` is an invariant the storage
+        enforces, and two clocks disagreeing must not make a document unsaveable.
+        """
+        self.updated_at = max(datetime.now(tz=UTC), self.updated_at)
+
+    def _require_pending(self, transition: str, version: int) -> None:
+        if version != self.version:
+            raise DomainValidationError(
+                f"Document.{transition}: upload {version} is not the last upload, "
+                f"{self.version} is"
+            )
+        if self.status is not DocumentStatus.PENDING:
+            raise DomainValidationError(
+                f"Document.{transition}: the upload must be pending, it is {self.status.value}"
+            )
 
 
 def _validate_chunks(document_id: DocumentId, chunks: list[Chunk]) -> None:

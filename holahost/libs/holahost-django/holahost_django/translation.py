@@ -21,13 +21,12 @@ from holahost_db import classify_driver_error
 def translate_db_errors() -> Iterator[None]:
     """Wrap one database call, translating Django's errors to the three-type contract.
 
-    Raises:
-        ConcurrentUpdateError: serialization failure, deadlock, or a lock-wait
-            statement-timeout cancellation — the caller may retry the whole transaction.
-        IntegrityError: uniqueness/FK/check violation, or an RLS policy rejection — a
-            defect; do not retry.
-        StorageUnavailableError: connection lost, pool exhausted, or any other failure
-            Django reports with no driver error behind it — retrying in-request is
+    Raises — which one, as ``holahost_db.classify_driver_error`` decides:
+        ConcurrentUpdateError: the transaction was rolled back over a conflict or a
+            timeout — the caller may retry it whole.
+        IntegrityError: the database refused what it was sent — a defect; do not retry.
+        StorageUnavailableError: the database is away, the pool is exhausted, or Django
+            reports a failure with no driver error behind it — retrying in-request is
             pointless.
     """
     try:

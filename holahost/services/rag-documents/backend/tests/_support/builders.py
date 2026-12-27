@@ -10,7 +10,9 @@ from domain.entities.document import Document
 from domain.value_objects.chunk_index import ChunkIndex
 from domain.value_objects.document_id import DocumentId
 from domain.value_objects.document_name import DocumentName
+from domain.value_objects.document_status import DocumentStatus
 from domain.value_objects.embedding import EMBEDDING_DIM, Embedding
+from domain.value_objects.indexing_failure import IndexingFailure
 from domain.value_objects.mime_type import MimeType
 from domain.value_objects.owner_subject import OwnerSubject
 from domain.value_objects.page_number import PageNumber
@@ -29,10 +31,15 @@ def make_document(
     name: str = "Guidebook.pdf",
     mime_type: str = "application/pdf",
     chunk_count: int = 1,
+    status: DocumentStatus = DocumentStatus.INDEXED,
+    failure: IndexingFailure | None = None,
+    version: int = 1,
+    attempts: int = 0,
 ) -> Document:
-    """A valid, already-persisted ``Document`` (uses ``from_repo``, no re-validation).
-    ``chunks`` is ``None``, matching what a real read returns — use
-    ``make_document_with_chunks`` where a repo's ``add()`` needs real ``Chunk``s."""
+    """A valid, already-persisted ``Document`` (uses ``from_repo``, no re-validation) —
+    by default one whose only upload was indexed. ``chunks`` is ``None``, matching what a
+    real read returns — use ``make_document_with_chunks`` where a repo's ``add()`` or
+    ``update()`` needs real ``Chunk``s."""
     now = datetime.now(tz=UTC)
     return Document.from_repo(
         id=DocumentId.new(),
@@ -40,6 +47,10 @@ def make_document(
         name=DocumentName(name),
         mime_type=MimeType(mime_type),
         chunk_count=chunk_count,
+        status=status,
+        failure=failure,
+        version=version,
+        attempts=attempts,
         created_at=now,
         updated_at=now,
     )
@@ -52,18 +63,19 @@ def make_document_with_chunks(
     mime_type: str = "application/pdf",
     chunk_count: int = 1,
 ) -> Document:
-    """A valid, freshly-created ``Document`` (via ``Document.create``) with real
-    ``Chunk``s attached — ``DocumentsRepo.add()`` requires ``document.chunks`` to be
-    set, which ``make_document``'s ``from_repo``-based document never has."""
+    """A valid ``Document`` whose first upload was just indexed (``Document.create``,
+    then ``complete``), with the real ``Chunk``s still attached — which
+    ``make_document``'s ``from_repo``-based document never has."""
     document_id = DocumentId.new()
     chunks = [make_chunk(document_id=document_id, index=i) for i in range(chunk_count)]
-    return Document.create(
+    document = Document.create(
         id=document_id,
         owner=OwnerSubject(owner),
         name=DocumentName(name),
         mime_type=MimeType(mime_type),
-        chunks=chunks,
     )
+    document.complete(document.version, MimeType(mime_type), chunks)
+    return document
 
 
 def make_chunk(

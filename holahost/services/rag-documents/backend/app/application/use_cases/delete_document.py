@@ -2,10 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
-from holahost_db import retry_on_concurrent_update
-
 from application.dto.documents import DeleteDocumentCmd
 from application.exceptions import NotFoundError
 from application.ports.owner_scope import OwnerScope
@@ -15,16 +11,19 @@ from domain.value_objects.document_id import DocumentId
 from domain.value_objects.owner_subject import OwnerSubject
 
 
-@dataclass
 class DeleteDocumentUseCase:
-    """Delete a document and its chunks (cascade) in one locked transaction."""
+    """Delete a document, and with it (cascade) its chunks and its stored files, in one
+    locked transaction."""
 
-    documents_repo: DocumentsRepo
-    owner_scope: OwnerScope
-    uow: UnitOfWork
+    def __init__(
+        self, *, documents_repo: DocumentsRepo, owner_scope: OwnerScope, uow: UnitOfWork
+    ) -> None:
+        self.documents_repo = documents_repo
+        self.owner_scope = owner_scope
+        self.uow = uow
 
     def execute(self, cmd: DeleteDocumentCmd) -> None:
-        """Delete the document, retrying on a concurrency conflict.
+        """Delete the document.
 
         :raises DomainValidationError: with `field` unset — a VO invariant no caller
             input could have violated (e.g. a malformed ``document_id`` that
@@ -36,22 +35,18 @@ class DeleteDocumentUseCase:
             owner — including on a second call for an already-deleted document
             (delete is idempotent by observable effect).
         :raises StorageUnavailableError: conscious pass-through.
-        :raises ConcurrentUpdateError: re-raised only after being retried twice.
+        :raises ConcurrentUpdateError: conscious pass-through, not retried here — see
+            `ReplaceDocumentUseCase.execute`.
         :raises IntegrityError: conscious pass-through.
         """
         doc_id = DocumentId.from_str(cmd.document_id)
         owner = OwnerSubject(cmd.owner)
 
-        def _delete() -> None:
-            with self.uow:
-                # Inside the retried block: a retry is a new transaction, and the scope
-                # went with the one that was rolled back.
-                self.owner_scope.bind(owner)
-                # Locked: idempotent delete must not race a concurrent
-                # replace/delete on the same document.
-                document = self.documents_repo.get(doc_id, lock=True)
-                if document is None:
-                    raise NotFoundError
-                self.documents_repo.delete(doc_id)
-
-        retry_on_concurrent_update(_delete)
+        with self.uow:
+            self.owner_scope.bind(owner)
+            # Locked: idempotent delete must not race a concurrent replace/delete on the
+            # same document.
+            document = self.documents_repo.get(doc_id, lock=True)
+            if document is None:
+                raise NotFoundError
+            self.documents_repo.delete(doc_id)

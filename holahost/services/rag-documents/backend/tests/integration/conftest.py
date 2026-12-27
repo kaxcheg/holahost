@@ -33,6 +33,9 @@ from holahost_sqlalchemy import SqlAlchemyUnitOfWork
 from jwt.algorithms import RSAAlgorithm
 from sqlalchemy import Engine, create_engine, text
 from testcontainers.community.postgres import PostgresContainer
+from testcontainers.community.rabbitmq import RabbitMqContainer
+from tests._support import lock_invariant
+from tests._support.compose import broker_account, broker_image
 from tests._support.db import AsOwner, build_test_uow, owner_transaction
 from tests._support.migrate import run_migrate, superuser_env
 
@@ -50,6 +53,8 @@ _APP_ROLE = "rag_documents_app"
 _APP_ROLE_PASSWORD = "rag-documents-app-test-only"  # test-only, not a real secret
 
 _KID = "kid-1"
+
+UNREACHABLE_BROKER_URL = "amqp://guest:guest@127.0.0.1:1//"
 
 # Not tempfile.TemporaryDirectory(): that auto-deletes on context exit, forcing a full
 # model re-download every run. A stable subdirectory under the real system temp dir
@@ -81,7 +86,7 @@ def _provision_app_role(superuser_dsn: str) -> None:
     # here, separately, so the privileges the deploy actually hands the app role stay honest.
     engine = create_engine(superuser_dsn)
     with engine.connect() as conn:
-        conn.execute(text(f"GRANT TRUNCATE ON documents, chunks TO {_APP_ROLE}"))
+        conn.execute(text(f"GRANT TRUNCATE ON documents, chunks, document_sources TO {_APP_ROLE}"))
         conn.commit()
     engine.dispose()
 
@@ -102,12 +107,33 @@ def _dsns() -> Iterator[tuple[str, str]]:
         # the FastAPI stack, so Alembic builds the schema — then role provisioning.
         run_migrate(web_stack="fastapi", superuser_dsn=superuser_dsn)
         _provision_app_role(superuser_dsn)
+        # Not the deploy's: every write the suite makes is checked to be under its
+        # document's lock (`tests/_support/lock_invariant.py`).
+        lock_invariant.install(superuser_dsn)
         yield superuser_dsn, _as_app_role(superuser_dsn)
 
 
 @pytest.fixture(scope="session")
 def pg_dsn(_dsns: tuple[str, str]) -> str:
     return _dsns[1]
+
+
+@pytest.fixture(scope="session")
+def broker() -> Iterator[RabbitMqContainer]:
+    """A real RabbitMQ — the image and the account `docker-compose.yml` runs — for the tests
+    that are about what only a broker shows. Started on first use: the rest of the suite
+    runs on a queue double and never pays for it."""
+    user, password = broker_account()
+    with RabbitMqContainer(broker_image(), username=user, password=password) as container:
+        yield container
+
+
+def broker_url(container: RabbitMqContainer) -> str:
+    """Read anew each time: a restarted container may be given another host port."""
+    user, password = broker_account()
+    host = container.get_container_host_ip()
+    port = container.get_exposed_port(container.port)
+    return f"amqp://{user}:{password}@{host}:{port}//"
 
 
 @pytest.fixture(scope="session")
@@ -149,7 +175,7 @@ def _truncation_engine(pg_dsn: str) -> Iterator[Engine]:
 
 @pytest.fixture(autouse=True)
 def _truncate_after(_truncation_engine: Engine) -> Iterator[None]:
-    """Empty both tables after every test, whichever stack's adapters the test used.
+    """Empty every table after every test, whichever stack's adapters the test used.
 
     On a connection of its own rather than through the `uow` fixture: the modules that
     test the Django adapters define a `uow` of their own, on Django's connection, and
@@ -157,7 +183,7 @@ def _truncate_after(_truncation_engine: Engine) -> Iterator[None]:
     """
     yield
     with _truncation_engine.begin() as connection:
-        connection.execute(text("TRUNCATE TABLE documents, chunks CASCADE"))
+        connection.execute(text("TRUNCATE TABLE documents, chunks, document_sources CASCADE"))
 
 
 # ---- A token issuer, for the real application -------------------------------------------
@@ -256,6 +282,13 @@ def service_env(pg_dsn: str, jwks_url: str) -> dict[str, str]:
         "RATE_LIMIT_USER_READ": "600",
         "RATE_LIMIT_SERVICE_INGEST": "60",
         "RATE_LIMIT_SERVICE_READ": "600",
+        "RATE_LIMIT_USER_STATUS": "3600",
+        "RATE_LIMIT_SERVICE_STATUS": "3600",
+        # A broker nothing listens on: the end-to-end suites run on a queue double
+        # (`tests/_support/worker.py`), so an upload that reaches the real adapter is one a
+        # test forgot to give the double — and it answers `503` rather than pass quietly.
+        # The tests that are about a real broker start one of their own.
+        "BROKER_URL": UNREACHABLE_BROKER_URL,
         "JWT_CLOCK_SKEW_SECONDS": "30",
         "JWKS_URL": jwks_url,
         "EXPECTED_ALGORITHM": "RS256",

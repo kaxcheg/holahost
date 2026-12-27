@@ -19,7 +19,8 @@ from rest_framework.views import APIView
 
 from application.exceptions import (
     ApplicationError,
-    TooManyChunksError,
+    DocumentNotReadyError,
+    IndexingUnavailableError,
     UnsupportedMediaTypeError,
     UploadTooLargeError,
 )
@@ -42,7 +43,8 @@ urlpatterns = [
         "unsupported-media-type",
         _raising(lambda: UnsupportedMediaTypeError(allowed=("application/pdf",))),
     ),
-    path("too-many-chunks", _raising(lambda: TooManyChunksError(limit=500, actual=600))),
+    path("not-ready", _raising(lambda: DocumentNotReadyError(status="pending"))),
+    path("indexing-unavailable", _raising(IndexingUnavailableError)),
     path("not-found", _raising(NotFoundError)),
     # No production code constructs one; the handler must still not leak it.
     path("unmapped", _raising(lambda: ApplicationError(INTERNAL_INVARIANT_MESSAGE))),

@@ -20,7 +20,8 @@ from tests._support.fastapi import register_test_handlers
 
 from application.exceptions import (
     ApplicationError,
-    TooManyChunksError,
+    DocumentNotReadyError,
+    IndexingUnavailableError,
     UnsupportedMediaTypeError,
     UploadTooLargeError,
 )
@@ -44,9 +45,13 @@ def _build_app() -> FastAPI:
     def unsupported_media_type() -> None:
         raise UnsupportedMediaTypeError(allowed=("application/pdf",))
 
-    @app.get("/too-many-chunks")
-    def too_many_chunks() -> None:
-        raise TooManyChunksError(limit=500, actual=600)
+    @app.get("/not-ready")
+    def not_ready() -> None:
+        raise DocumentNotReadyError(status="pending")
+
+    @app.get("/indexing-unavailable")
+    def indexing_unavailable() -> None:
+        raise IndexingUnavailableError
 
     @app.get("/not-found")
     def not_found() -> None:
@@ -90,20 +95,18 @@ class TestTheContract:
         for path, error in [
             ("/upload-too-large", UploadTooLargeError),
             ("/unsupported-media-type", UnsupportedMediaTypeError),
-            ("/too-many-chunks", TooManyChunksError),
+            ("/not-ready", DocumentNotReadyError),
+            ("/indexing-unavailable", IndexingUnavailableError),
             ("/not-found", NotFoundError),
         ]:
             response = client.get(path)
             assert response.status_code == ERROR_CONTRACT[error], path
             assert response.json()["error"]["code"] == error.__name__, path
 
-    def test_two_errors_may_share_a_status_and_stay_distinguishable(self) -> None:
-        # `TooManyChunksError` and `ParsedTextTooLargeError` are both 422; the identity,
-        # not the status, is what a consumer branches on.
-        client = _client()
+    def test_a_document_not_ready_tells_its_status(self) -> None:
+        response = _client().get("/not-ready")
 
-        assert client.get("/too-many-chunks").status_code == 422
-        assert client.get("/too-many-chunks").json()["error"]["code"] == "TooManyChunksError"
+        assert response.json()["error"]["details"] == {"status": "pending"}
 
     def test_details_reach_the_caller(self) -> None:
         response = _client().get("/upload-too-large")

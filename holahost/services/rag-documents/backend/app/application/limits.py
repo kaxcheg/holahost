@@ -11,6 +11,19 @@ MAX_UPLOAD_SIZE = 8 * 1024 * 1024  # 8 MiB
 MIN_EXTRACTED_TEXT_CHARS = 200
 MAX_PARSED_TEXT_LENGTH = 200_000
 
+# The worker's. A run is counted before its work starts, so a process killed under it —
+# out of memory, the hard time limit, a rollout — is a spent start; past the cap the
+# upload ends `failed` rather than being delivered and killed without end.
+MAX_INDEXING_ATTEMPTS = 3
+# The run checks it itself, between steps and between embedding batches; nothing
+# interrupts it from outside. The pool's hard limit, a minute above, is the backstop for a
+# call that never returns.
+INDEXING_TIME_LIMIT_SECONDS = 600
+# The embedder is called a batch at a time, so the time limit is checked every few seconds
+# of embedding rather than once after all of it, and the worker's peak memory does not
+# grow with the document.
+EMBEDDING_BATCH_SIZE = 256
+
 # MAX_QUERY_LENGTH / SEARCH_TOP_K / SIMILARITY_THRESHOLD are deliberately absent: all
 # three are environment configuration, injected into `SearchDocumentUseCase` from
 # `Settings` by the composition root. Repeating them here as constants would shadow the

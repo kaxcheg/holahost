@@ -42,7 +42,9 @@ than left watching a silent prompt."""
 
 _RATE_LIMITED = "RateLimitExceededError"
 _NOT_FOUND = "NotFoundError"
+_NOT_READY = "DocumentNotReadyError"
 _UPSTREAM_LLM = "UpstreamLlmError"
+_INDEXING_UNAVAILABLE = "IndexingUnavailableError"
 # The statuses a service refuses a request's content with: the caller has to change the request.
 _REJECTED_STATUSES = frozenset({400, 409, 413, 415, 422})
 
@@ -130,7 +132,8 @@ class ServiceCaller:
         :raises LimitReachedError: 429 not worth waiting out, or still refused after
             `RETRY_ON_429_MAX` waits.
         :raises ProviderUnavailableError: 502 `UpstreamLlmError`.
-        :raises ServiceUnreachableError: no connection, a timeout, or 503.
+        :raises ServiceUnreachableError: no connection, a timeout, or 503 — tokens that cannot be
+            validated, or an upload that cannot be queued.
         :raises UnexpectedResponseError: any other status outside 2xx.
         """
         url = f"{self._origin}{self._api_base}{path}"
@@ -191,15 +194,22 @@ def _rate_limit_wait(response: httpx.Response, envelope: _Envelope | None) -> in
 def _error_of(response: httpx.Response, envelope: _Envelope | None, origin: str) -> GuestReplyError:
     """The error a refused call raises.
 
-    401 and 503 come from the services' authentication middleware, ahead of their error handling,
-    and each has one meaning whichever service answers — so they are told apart by status alone,
-    before the envelope is looked at.
+    401 comes from the services' authentication middleware, ahead of their error handling, and
+    means one thing whichever service answers — so it is told apart by status alone, before the
+    envelope is looked at. So is 503, with one exception the envelope names: the documents
+    service unable to queue an upload, which is past authentication and stored nothing.
     """
     status = response.status_code
     if status == 401:
         return TokenRejectedError(
             f"{origin} refused the token — expired, or not minted for this stack; mint a new one: "
             "make -s -C holahost/tools/dev-minter token"
+        )
+    if status == 503 and envelope is not None and envelope.code == _INDEXING_UNAVAILABLE:
+        return ServiceUnreachableError(
+            f"{origin} cannot queue the upload right now (503) — nothing was stored; try again",
+            code=envelope.code,
+            details=envelope.details,
         )
     if status == 503:
         return ServiceUnreachableError(
@@ -215,6 +225,14 @@ def _error_of(response: httpx.Response, envelope: _Envelope | None, origin: str)
     code, details = envelope.code, envelope.details
     if status == 404 and code == _NOT_FOUND:
         return DocumentNotFoundError("document not found", code=code, details=details)
+    if status == 409 and code == _NOT_READY:
+        # Nothing of the document is indexed: its upload is still pending, or it failed.
+        not_ready = (
+            "the document could not be indexed"
+            if details.get("status") == "failed"
+            else "the document is not indexed yet"
+        )
+        return RequestRejectedError(not_ready, code=code, details=details)
     if status == 429:
         return LimitReachedError(envelope.message, code=code, details=details)
     if status == 502 and code == _UPSTREAM_LLM:

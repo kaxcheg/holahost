@@ -14,12 +14,13 @@ import uuid
 
 import pytest
 from holahost_http.testing import AsgiClient
+from tests._support.worker import DrainedQueue
 
 pytestmark = pytest.mark.integration
 
 
 def test_sentinel_fact_is_retrievable_after_ingest(
-    client: AsgiClient, auth_headers: dict[str, str]
+    client: AsgiClient, auth_headers: dict[str, str], indexing: DrainedQueue
 ) -> None:
     sentinel = f"sentinel-fact-{uuid.uuid4().hex}"
     # > MIN_EXTRACTED_TEXT_CHARS (200), same margin as test_app_end_to_end.py's own fixture text.
@@ -36,8 +37,9 @@ def test_sentinel_fact_is_retrievable_after_ingest(
         data={"name": "grounding-test-doc"},
         headers=auth_headers,
     )
-    assert create_resp.status_code == 201, create_resp.text
+    assert create_resp.status_code == 202, create_resp.text
     document_id = create_resp.json()["document_id"]
+    indexing.drain()
 
     search_resp = client.post(
         f"/api/rag-documents/documents/{document_id}/search",

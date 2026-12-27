@@ -19,10 +19,14 @@ from holahost_http import ASGIApp
 pytestmark = pytest.mark.integration
 
 _SET_OWNER = "SELECT set_config('app.current_owner', 'o', true)"
+# Under the document's lock, taken by the same statement before its row is written: the
+# suite's database refuses a write without it (`tests/_support/lock_invariant.py`).
 _INSERT_DOCUMENT = (
+    "WITH held AS (SELECT pg_advisory_xact_lock("
+    "hashtextextended('8f14e45f-ceea-467a-9f0a-1c2d3e4f5a6b', 0))) "
     "INSERT INTO documents (id, owner_subject, name, mime_type, chunk_count, "
-    "created_at, updated_at) VALUES (gen_random_uuid(), 'o', 'n', 'text/plain', "
-    "1, now(), now())"
+    "created_at, updated_at) SELECT '8f14e45f-ceea-467a-9f0a-1c2d3e4f5a6b'::uuid, 'o', 'n', "
+    "'text/plain', 1, now(), now() FROM held"
 )
 _COUNT_DOCUMENTS = "SELECT count(*) FROM documents"
 

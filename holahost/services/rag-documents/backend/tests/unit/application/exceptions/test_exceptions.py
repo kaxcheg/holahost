@@ -13,9 +13,14 @@ is asserted where that decision lives — `test_error_schemas.py`.
 from __future__ import annotations
 
 from application.exceptions import (
+    UPLOAD_FAILURES,
     ApplicationError,
+    DocumentNotReadyError,
     DocumentParseError,
     EmptyDocumentError,
+    IndexingAttemptsExhaustedError,
+    IndexingTimedOutError,
+    IndexingUnavailableError,
     ParsedTextTooLargeError,
     TooManyChunksError,
     UnsupportedMediaTypeError,
@@ -84,3 +89,46 @@ class TestTooManyChunksError:
         error = TooManyChunksError(limit=500, actual=501)
         assert error.code == "TooManyChunksError"
         assert error.details_dict() == {"limit": 500, "actual": 501}
+
+
+class TestDocumentNotReadyError:
+    def test_wire_shape(self) -> None:
+        # The status is what tells "come back later" (pending) from "replace it" (failed).
+        error = DocumentNotReadyError(status="pending")
+        assert error.code == "DocumentNotReadyError"
+        assert error.details_dict() == {"status": "pending"}
+
+
+class TestIndexingUnavailableError:
+    def test_has_its_own_identity_and_no_details(self) -> None:
+        error = IndexingUnavailableError()
+        assert error.code == "IndexingUnavailableError"
+        assert error.details_dict() == {}
+
+
+class TestIndexingTimedOutError:
+    def test_wire_shape(self) -> None:
+        error = IndexingTimedOutError(limit_seconds=600)
+        assert error.code == "IndexingTimedOutError"
+        assert error.details_dict() == {"limit_seconds": 600}
+
+
+class TestIndexingAttemptsExhaustedError:
+    def test_wire_shape(self) -> None:
+        error = IndexingAttemptsExhaustedError(attempts=3)
+        assert error.code == "IndexingAttemptsExhaustedError"
+        assert error.details_dict() == {"attempts": 3}
+
+
+class TestTheFailuresOfAnUpload:
+    def test_are_the_pipeline_s_refusals_and_the_two_the_worker_raises_itself(self) -> None:
+        # A closed list, like the HTTP contract: whatever else ends a run is recorded as
+        # `InternalError`, and its reason goes to the log alone.
+        assert set(UPLOAD_FAILURES) == {
+            DocumentParseError,
+            EmptyDocumentError,
+            ParsedTextTooLargeError,
+            TooManyChunksError,
+            IndexingTimedOutError,
+            IndexingAttemptsExhaustedError,
+        }

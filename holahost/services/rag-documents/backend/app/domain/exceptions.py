@@ -39,10 +39,10 @@ class DomainValidationError(ValueError):
 class ChunkCountExceededError(DomainValidationError):
     """A document was given more chunks than `MAX_CHUNKS_PER_DOCUMENT` allows.
 
-    Its own type rather than a `field` value to compare against: `Document.create` and
-    `replace_content` raise `DomainValidationError` for three invariants, and only this
-    one is the caller's to fix (`422 TooManyChunksError`), so the use case must
-    select exactly it and let the other two reach the `500` they deserve. Selecting on
+    Its own type rather than a `field` value to compare against: `Document.complete`
+    raises `DomainValidationError` for several invariants, and only this one is the
+    caller's to fix (`TooManyChunksError`), so the use case must select exactly it and
+    let the others surface as the internal defects they are. Selecting on
     `field == "chunk_count"` would put that in a string comparison no type checker sees.
 
     Carries `field` anyway, per the base class's convention.

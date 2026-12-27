@@ -10,7 +10,8 @@ from __future__ import annotations
 
 
 class StorageUnavailableError(Exception):
-    """The database is unreachable, or a call to it timed out.
+    """The database is unreachable, short of resources, or shutting down — something that
+    goes away by itself.
 
     Retrying inside the same request is pointless — callers propagate this up rather than
     loop on it.
@@ -18,7 +19,8 @@ class StorageUnavailableError(Exception):
 
 
 class ConcurrentUpdateError(Exception):
-    """A deadlock, serialization failure, or lock-wait timeout rolled back the transaction.
+    """A deadlock, a serialization failure, or a lock-wait or statement timeout rolled back
+    the transaction.
 
     The database rolled it back, not application code, so each retry starts from fresh
     state rather than repeating the same conflict — the caller may retry the whole
@@ -27,10 +29,13 @@ class ConcurrentUpdateError(Exception):
 
 
 class IntegrityError(Exception):
-    """A uniqueness, foreign-key, or check constraint was violated.
+    """The database refused what it was sent: a uniqueness, foreign-key or check
+    constraint, a row-level-security ``WITH CHECK``, data it cannot take, a statement it
+    cannot run.
 
-    A defect: entity invariants or a lock should have prevented the conflict before it
-    reached storage. Not retried. Where a key conflict is a *normal* outcome — a redelivery,
-    an idempotent insert — the implementation is expected to absorb it (``ON CONFLICT``)
-    rather than let this reach the caller.
+    A defect: entity invariants, validation or a lock should have prevented it before it
+    reached storage, and the same statement is refused again. Not retried. Where a key
+    conflict is a *normal* outcome — a redelivery, an idempotent insert — the
+    implementation is expected to absorb it (``ON CONFLICT``) rather than let this reach
+    the caller.
     """

@@ -26,6 +26,10 @@ HEALTH_PATH = f"{API_BASE_URL}/health"
 # pick which one imports the other.
 INGEST_BUCKET = "ingest"
 READ_BUCKET = "read"
+# Reading a document: the cheapest request there is, and what the two-phase contract makes a
+# caller repeat while an upload is pending. A bucket of its own, so following uploads does
+# not spend what a caller has for searching.
+STATUS_BUCKET = "status"
 
 # The unit every RATE_LIMIT_* setting is counted in. A constant rather than a
 # setting: the window is what those numbers *mean*, and halving it would silently halve
@@ -63,6 +67,8 @@ def bucket_for(method: str, path: str) -> str | None:
         return INGEST_BUCKET
     if method == "PUT":
         return INGEST_BUCKET
+    if method == "GET":
+        return STATUS_BUCKET
     return READ_BUCKET
 
 
@@ -87,5 +93,6 @@ __all__ = [
     "RATE_LIMIT_WINDOW_SECONDS",
     "READ_BUCKET",
     "REPORTED_UPLOAD_LIMIT",
+    "STATUS_BUCKET",
     "bucket_for",
 ]

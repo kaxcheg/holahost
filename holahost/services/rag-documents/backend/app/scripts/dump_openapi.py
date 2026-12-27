@@ -31,9 +31,13 @@ _BACKEND = Path(__file__).resolve().parents[2]
 _ENV_EXAMPLE = _BACKEND.parent / "infra" / "envs" / "dev" / ".env.example"
 _OUTPUT = _BACKEND.parent / "docs" / "openapi.json"
 
-# The one variable `.env.example` deliberately omits — it is a password, and dev's real one
-# is only ever in the gitignored copy. Any value works: nothing here opens a connection.
-_PLACEHOLDER_ENV = {"POSTGRES_PASSWORD": "not-a-real-password"}
+# The two variables `.env.example` deliberately omits: a password, whose dev value is only
+# ever in the gitignored copy, and the broker's URL, which `docker-compose.yml` sets beside
+# the broker's own credentials. Any value works: nothing here opens a connection.
+_PLACEHOLDER_ENV = {
+    "POSTGRES_PASSWORD": "not-a-real-password",
+    "BROKER_URL": "amqp://nowhere.invalid//",
+}
 
 
 def _load_env_example() -> dict[str, str]:

@@ -87,7 +87,6 @@ class _Call:
     provider_budgets: dict[ProviderName, Budget]
 
 
-@dataclass
 class GenerateUseCase:
     """Resolve the model, check what can be checked locally, then pay a provider for an answer.
 
@@ -104,17 +103,32 @@ class GenerateUseCase:
     registry, the generation provider and the idempotency store are process-wide.
     """
 
-    providers: ProvidersRepo
-    generation_provider: GenerationProvider
-    budget_repo: BudgetRepo
-    usage_repo: UsageRepo
-    idempotency_store: IdempotencyStore
-    uow: UnitOfWork
-    default_budget_policy: BudgetPolicy
-    budget_policy_overrides: Mapping[ClientId, BudgetPolicy]
-    monotonic: Callable[[], float]
-    sleep: Callable[[float], None]
-    random: Callable[[], float]
+    def __init__(
+        self,
+        *,
+        providers: ProvidersRepo,
+        generation_provider: GenerationProvider,
+        budget_repo: BudgetRepo,
+        usage_repo: UsageRepo,
+        idempotency_store: IdempotencyStore,
+        uow: UnitOfWork,
+        default_budget_policy: BudgetPolicy,
+        budget_policy_overrides: Mapping[ClientId, BudgetPolicy],
+        monotonic: Callable[[], float],
+        sleep: Callable[[float], None],
+        random: Callable[[], float],
+    ) -> None:
+        self.providers = providers
+        self.generation_provider = generation_provider
+        self.budget_repo = budget_repo
+        self.usage_repo = usage_repo
+        self.idempotency_store = idempotency_store
+        self.uow = uow
+        self.default_budget_policy = default_budget_policy
+        self.budget_policy_overrides = budget_policy_overrides
+        self.monotonic = monotonic
+        self.sleep = sleep
+        self.random = random
 
     def execute(self, cmd: GenerateCmd) -> GenerateResult:
         """Generate an answer for `cmd`.

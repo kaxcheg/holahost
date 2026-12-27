@@ -8,7 +8,7 @@ is meant to be copy-pasted as written from `holahost/services/rag-documents/` un
 | Terraform root | What it creates | Applied |
 |---|---|---|
 | `infra/common` | ECR repository `rag-documents` + lifecycle policy | once, shared by all environments |
-| `infra/envs/staging` | DB password secrets (Secrets Manager, value-less), CloudWatch log group, metric filters, 5xx and p95-ingest alarms, SNS topic | once, before staging's first deploy |
+| `infra/envs/staging` | DB password secrets (Secrets Manager, value-less), CloudWatch log group, metric filters, alarms (5xx, ingest/accept/search p95, two success rates, uploads never finished, tasks dead-lettered), dashboard with lost uploads, SNS topic | once, before staging's first deploy |
 | `infra/envs/prod` | the same, for prod | once, before prod's first deploy |
 
 Each environment is its own directory rather than a Terraform workspace: environments differ in
@@ -19,6 +19,14 @@ from it.
 State lives in the S3 bucket `holahost-tfstate-common` with native locking (`use_lockfile = true`,
 Terraform ≥ 1.10, no DynamoDB table). The bucket is a one-time platform bootstrap created outside
 Terraform, not part of this service's roots.
+
+The compose project (`docker-compose.yml`, the same in every environment) runs four containers:
+`api` (the application, on `backbone` and the project network), `worker` (the same image with
+Celery's command — it indexes uploads), `rabbitmq` (the task queue, project network only, a
+`rabbitmq-data` volume and the fixed hostname `rabbitmq`) and `postgres`. An upload is accepted by
+`api` (`202`, `status: "pending"`) and indexed by `worker`; a caller reads the document until it is
+`indexed` or `failed`. The broker's account is fixed and not secret — it is written in the compose
+file, with the URL both containers use; nothing in `.env` or Secrets Manager.
 
 **Platform dependency.** The staging and prod procedures below assume the platform compute layer —
 EC2 instance, security group, API Gateway, CloudFront — already exists. That layer is not part of
@@ -130,21 +138,29 @@ curl http://localhost:8080/api/rag-documents/health          # -> {"status":"ok"
 ```bash
 curl http://localhost:8080/api/rag-documents/health
 
-# profile operation: create -> search -> delete
+# profile operation: create -> read until indexed -> search -> delete
 curl -sX POST http://localhost:8080/api/rag-documents/documents \
   -H "Authorization: Bearer <token>" -H "X-Request-ID: manual-check-1" \
   -F file=@/path/to/doc.pdf -F name="check doc"
-# -> {"document_id": "...", ...}; then search that id, then DELETE it.
+# -> 202 {"document_id": "...", "status": "pending", ...}
+curl -s http://localhost:8080/api/rag-documents/documents/<document_id> \
+  -H "Authorization: Bearer <token>" -H "X-Request-ID: manual-check-2"
+# repeat, 1 s doubling to 10 s apart, until "status" is "indexed" (or "failed", with the reason
+# in "failure"); then search that id, then DELETE it.
 ```
 
-Logs: `make dev-logs`. Grep for `op_completed` (one event per request) and `startup_completed`
-(model load and migration readiness at boot).
+Logs: `make dev-logs`. Grep for `op_completed`: the request's line (`route: "POST /documents"`)
+says the upload was accepted, the worker's (`route: "TASK index_document"`, the same
+`request_id`) says what became of it, with `stage_ms` per stage. `startup_completed` is written by
+the application at boot and by the worker's child when it is ready to take tasks;
+`worker_start_failed` means the worker's child could not build what a run needs (see "A document
+stays pending").
 
 **3. Update**
 
 ```bash
 make dev-down
-make dev-up          # rebuild, re-run migrations and provisioning, recreate the api container
+make dev-up          # rebuild, re-run migrations and provisioning, recreate api and worker
 ```
 
 **4. Rollback**
@@ -155,7 +171,7 @@ the schema state is suspect, `make dev-down-v` wipes the Postgres volume and you
 **Recreate dependencies from scratch**
 
 ```bash
-make dev-down-v      # drops the pgdata AND model-cache volumes
+make dev-down-v      # drops the pgdata, model-cache AND rabbitmq-data volumes
 make dev-up
 ```
 
@@ -208,8 +224,18 @@ aws secretsmanager put-secret-value \
 curl https://staging.hola.host/api/rag-documents/health
 ```
 
-CloudWatch Logs group `/holahost/staging/rag-documents` — grep `op_completed` and
-`startup_completed`. Alarms: `rag-documents-staging-5xx`, `rag-documents-staging-ingest-p95`.
+The characteristic operation, as in dev "Check": create a document, read it until it is `indexed`,
+find a fragment in it, delete it. CloudWatch Logs group `/holahost/staging/rag-documents` — the
+`api/*` streams hold the requests' `op_completed`, the `worker/*` streams the runs' (`route: "TASK
+index_document"`, with `stage_ms`); both write `startup_completed`. Alarms:
+`rag-documents-staging-5xx`, `-ingest-p95` (an upload accepted to searchable), `-accept-p95`,
+`-search-p95`, `-success-ingest-rate` (accepting and indexing together, a refused file aside),
+`-success-search-rate`, `-uploads-unfinished`, `-task-dead-lettered`. The success rates count a
+5xx as a failure, never a 4xx.
+
+The health route and the deploy's smoke check are the application's: a deploy whose worker does
+not start is green. What notices it is `-uploads-unfinished` — and `docker compose ps worker` on
+the instance.
 
 **3. Update**
 
@@ -224,13 +250,72 @@ The `release-v<version>` tag is not applied here. It is written later by `promot
 digest that actually shipped: the ECR repository is immutable, and a release branch takes more than
 one commit, so a tag derived from the branch could not be written twice.
 
+The swap recreates `worker` as well. A run in progress is cut (the stop grace is 60 s), its task is
+delivered again to the new worker, and its upload has spent one of its three attempts. Tasks queued
+by one release are run by the next, so the task's name (`index_document`) and its values change
+only compatibly, as a migration does.
+
 **4. Rollback**
 
 Redeploy the previous image digest via SSM Run Command (`docker compose up -d` with
 `IMAGE=<previous digest>`). If the last migration is irreversible, restore the database from a
-snapshot rather than running the migration tool's downgrade.
+snapshot rather than running the migration tool's downgrade. Rolling back past the release that
+made uploads asynchronous is a schema question, not only an image one: the older code reads
+documents but not their upload state, and a document still `pending` or `failed` there would be
+served as if indexed with zero chunks — replace or delete those first.
 
-**5. Rotate a DB password**
+**5. A document stays pending**
+
+Its upload was accepted and no run finished it. In order:
+
+1. `docker compose ps worker` — not running, or restarting: read its log. `worker_start_failed`
+   with a reason means its child could not start (a database role that bypasses row-level
+   security, an unreachable database, a model that does not load); it takes no task meanwhile, and
+   the queued tasks wait — they run once the cause is fixed and the worker restarts.
+2. Running, and the run's line says `skipped` for that document: a newer upload superseded it, or
+   it was a repeat — read the document again; its `version` moved on.
+   If it says `StorageUnavailableError` or `ConcurrentUpdateError`, the database was away for that
+   run and the task is waiting out a pause in RabbitMQ (`celery_delayed_*` queues) — the next line
+   for it comes within a minute; it finishes once the database answers again.
+3. Running, no line for that document at all: the task is not in the queue — a broker that lost its
+   volume, or a purged queue. `docker compose exec rabbitmq rabbitmqctl list_queues name messages`.
+   Nothing re-queues it by itself: the owner replaces the document with the same file (`PUT`),
+   which queues a new upload. This is a lost upload, and the dashboard's "Lost uploads" counts it:
+   accepted, and neither a run of its task nor its dead-lettering ever settled it.
+
+A run that keeps being killed (out of memory, the hard limit) ends `failed` with
+`IndexingAttemptsExhaustedError` after three starts — `attempt > 1` on the runs' lines is its trace.
+
+**6. A task in the dead-letter queue**
+
+The alarm `task-dead-lettered`, or a `task_dead_lettered` line: the worker could not run a task — a
+name it does not know, arguments the task does not take, a body it cannot read, an exception
+outside the task's guard. A release's defect, every one; RabbitMQ keeps the task in
+`indexing.dead` rather than dropping it, and its document stays `pending` meanwhile.
+
+1. Read the line: `outcome` is the error's type, `error_reason` its message, `document_id` and
+   `request_id` what the message named. Fix the cause and deploy.
+2. `docker compose exec rabbitmq rabbitmqctl list_queues name messages` — what `indexing.dead`
+   holds.
+3. Move them back: a shovel that takes what the queue holds now, through the queue's exchange, and
+   then removes itself. Each task runs again under the same check as any other: one superseded
+   since does nothing.
+
+```bash
+docker compose exec rabbitmq rabbitmq-plugins enable rabbitmq_shovel
+docker compose exec rabbitmq rabbitmqctl set_parameter shovel indexing-replay \
+  '{"src-protocol": "amqp091", "src-uri": "amqp://", "src-queue": "indexing.dead",
+    "src-predeclared": true, "src-delete-after": "queue-length",
+    "dest-protocol": "amqp091", "dest-uri": "amqp://",
+    "dest-exchange": "indexing", "dest-exchange-key": "indexing"}'
+```
+
+A task that is dead-lettered again after the replay was not fixed by the release; it comes back to
+`indexing.dead`, and nothing is lost. A dead-lettered upload is not a lost one: it was counted when
+it was dead-lettered, and the lines of its task after the move say `redriven: true` so that the
+upload-level metrics do not count it again.
+
+**7. Rotate a DB password**
 
 ```bash
 aws secretsmanager put-secret-value \
@@ -269,7 +354,7 @@ differences:
 `infra/envs/prod`. The first deploy is pipeline-driven (tag push), not manual.
 
 **2. Check:** `curl https://hola.host/api/rag-documents/health`; log group
-`/holahost/prod/rag-documents`; alarms `rag-documents-prod-5xx`, `rag-documents-prod-ingest-p95`.
+`/holahost/prod/rag-documents`; alarms `rag-documents-prod-*`, the same eight as staging's.
 
 **3. Update:** tag `rag-documents/vYYYYMMDD.N` on the `release/v*` commit that passed staging. Tag
 the release-branch commit, not the `main` merge commit: a squash merge lands on `main` as a new

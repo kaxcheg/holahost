@@ -29,7 +29,7 @@ from interface.http.edge import HEALTH_PATH
 from interface.http.errors import ERROR_CONTRACT
 
 _COMMITTED = Path(__file__).resolve().parents[5] / "docs" / "openapi.json"
-_PLATFORM_STATUSES = {"401", "403", "429", "503"}
+_PLATFORM_ONLY_STATUSES = {"401", "403", "429"}
 
 
 def _document() -> dict[str, Any]:
@@ -76,7 +76,13 @@ class TestWhatACallerMustSend:
 class TestWhatACallerMayReceive:
     def test_no_operation_declares_a_platform_answer(self) -> None:
         for name, operation in _guarded(_document()):
-            assert _PLATFORM_STATUSES.isdisjoint(operation["responses"]), name
+            assert _PLATFORM_ONLY_STATUSES.isdisjoint(operation["responses"]), name
+            # `503` is the platform's for a JWKS outage, and this service's own for an
+            # unreachable task queue: the status is shared, the answer described is only
+            # the service's.
+            if "503" in operation["responses"]:
+                schema = operation["responses"]["503"]["content"]["application/json"]["schema"]
+                assert schema["$ref"].endswith("/IndexingUnavailableErrorResponse"), name
 
     def test_every_error_in_the_contract_is_described(self) -> None:
         # Read from the committed file, not a fresh render: `make openapi-check` proves
