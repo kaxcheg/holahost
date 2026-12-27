@@ -21,6 +21,16 @@ from infrastructure.queue.celery_app import (
 
 _BROKER_FAILURES = (KombuError, AMQPError, MessageNacked, OSError)
 
+# One more attempt, at once, on a connection opened anew — for a connection the pool held
+# that the broker closed meanwhile: it restarted on its own, or an operator closed its
+# connections. Nothing tells an idle connection (it carries no heartbeat), so the publish
+# that next takes it is the first to learn. Only one, and with no pause: the request holds
+# the document's lock while this runs, and a broker that is really away refuses the second
+# attempt as it refused the first — a refused connection at once, a silent broker within
+# the publish timeout per wait (`INDEXING_PUBLISH_TIMEOUT_SECONDS` bounds the confirmation,
+# the connect and every socket read — `celery_app`).
+_ONE_MORE_ATTEMPT = {"max_retries": 1, "interval_start": 0, "interval_step": 0, "interval_max": 0}
+
 
 class CeleryIndexingQueue:
     """Publishes an upload's indexing and returns once the broker has confirmed it.
@@ -50,8 +60,8 @@ class CeleryIndexingQueue:
                     # is accepted at its commit, a few milliseconds later.
                     ACCEPTED_AT_HEADER: int(time.time() * 1000),
                 },
-                # Never retried: the request holds the document's lock while this runs.
-                retry=False,
+                retry=True,
+                retry_policy=_ONE_MORE_ATTEMPT,
                 timeout=INDEXING_PUBLISH_TIMEOUT_SECONDS,
                 confirm_timeout=INDEXING_PUBLISH_TIMEOUT_SECONDS,
                 # A message the broker cannot route is returned, and the return raises —

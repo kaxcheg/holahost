@@ -125,12 +125,13 @@ def build_publisher_app(broker_url: str) -> Celery:
     """The application's side: `build_celery_app`, with every read and write on a broker
     connection bounded by the publish timeout.
 
-    The publish's own `timeout` is not enough. A broker that stops answering fails the
-    publish in time, and then the producer pool closes the broken connection the polite
-    way — a channel close, and a wait for the broker's reply with no timeout at all. The
-    request would hang there, holding the document's lock, for as long as the broker is
-    away. Bounded at the socket, the close fails in time too, and the connection is
-    dropped.
+    The publish's own `timeout` bounds only the wait for the broker's confirmation, and
+    opening a connection is bounded by the connect timeout. Other waits on a connection
+    carry no timeout of their own: opening a channel on a connection just opened, and the
+    polite close of a broken one — a channel close, then a wait for the broker's reply. A
+    broker that stops answering partway — after it took a new connection — would hold the
+    request there, with the document's lock, for as long as it is away. Bounded at the
+    socket, every such wait fails in time, and the connection is dropped.
 
     Not the worker's: its consumer waits on the broker for as long as no task comes.
     """

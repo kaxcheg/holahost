@@ -73,9 +73,10 @@ class TestAPublish:
         assert isinstance(accepted_at, int)
         assert before - 1 <= accepted_at <= after
 
-    def test_is_bounded_and_never_retried(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # It runs while the request holds the document's lock: Celery's own retry would
-        # stretch that past any timeout.
+    def test_is_bounded_and_tried_once_more_at_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # It runs while the request holds the document's lock: Celery's default retry policy
+        # — three more attempts, with pauses — would stretch that. One more, with no pause,
+        # is for a pooled connection the broker closed meanwhile.
         app = build_celery_app(_NOWHERE)
         sent: list[dict[str, Any]] = []
         monkeypatch.setattr(app, "send_task", lambda name, **options: sent.append(options))
@@ -85,7 +86,13 @@ class TestAPublish:
         )
 
         (options,) = sent
-        assert options["retry"] is False
+        assert options["retry"] is True
+        assert options["retry_policy"] == {
+            "max_retries": 1,
+            "interval_start": 0,
+            "interval_step": 0,
+            "interval_max": 0,
+        }
         assert options["timeout"] == INDEXING_PUBLISH_TIMEOUT_SECONDS
         assert options["confirm_timeout"] == INDEXING_PUBLISH_TIMEOUT_SECONDS
         # Unroutable is a refusal, not a confirmed publish into nothing.

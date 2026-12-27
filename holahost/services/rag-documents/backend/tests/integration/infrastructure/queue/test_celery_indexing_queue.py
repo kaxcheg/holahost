@@ -118,9 +118,9 @@ class TestABrokerThatDoesNotAnswer:
         self, app: Celery, broker: RabbitMqContainer
     ) -> None:
         """A broker that went silent — not one that refuses, which fails at once — costs
-        three bounded operations: the publish, then the closing of its channel and of its
-        connection, each waiting at most the publish timeout. Without the bound on the
-        connection the close waits for ever (`build_publisher_app`)."""
+        three waits, each bounded by the publish timeout: the publish, then the one more
+        attempt's two tries to open a connection anew (`indexing_queue`), which a paused
+        broker does not answer either."""
         _enqueue(app)  # a connection in the pool, to a broker that then stops answering
         container = broker.get_wrapped_container()
         container.pause()
@@ -150,6 +150,39 @@ class TestABrokerThatDoesNotAnswer:
         _enqueue(app)
 
         assert _messages(broker, at_least=2) >= 2
+
+
+class TestABrokerThatClosedTheConnection:
+    """The broker went away and came back on its own — it crashed and its restart policy
+    brought it back, or an operator restarted it — while the application ran on. The
+    connection the producer pool holds is dead, and nothing has told the application: its
+    connections carry no heartbeat, so it learns only by using one."""
+
+    def test_the_next_publish_goes_through(self, app: Celery, broker: RabbitMqContainer) -> None:
+        # The broker is answering; an upload is not to be refused for a connection that was
+        # closed before it came.
+        _enqueue(app)
+        rabbitmqctl(broker, "close_all_connections", "the broker restarted")
+        _await_connections_closed(broker)
+
+        _enqueue(app)
+
+        assert _messages(broker, at_least=2) == 2
+
+
+def _await_connections_closed(broker: RabbitMqContainer) -> None:
+    # Closed on the broker's side, a connection stays listed until its client answers — and
+    # an idle client in a pool does not, until it is next used.
+    deadline = time.monotonic() + 10
+    while open_ := [
+        connection
+        for connection in json.loads(
+            rabbitmqctl(broker, "list_connections", "name", "state", "--formatter", "json")
+        )
+        if connection["state"] != "closed"
+    ]:
+        assert time.monotonic() < deadline, f"the broker did not close {open_}"
+        time.sleep(0.1)
 
 
 class TestAQueueThatIsNotThere:
