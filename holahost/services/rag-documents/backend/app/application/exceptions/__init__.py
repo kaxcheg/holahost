@@ -29,9 +29,14 @@ from holahost_http import (
 # importing every error it raises from one place, and so their rows in `ERROR_CONTRACT`
 # read like the others'.
 __all__ = [
+    "UPLOAD_FAILURES",
     "ApplicationError",
+    "DocumentNotReadyError",
     "DocumentParseError",
     "EmptyDocumentError",
+    "IndexingAttemptsExhaustedError",
+    "IndexingTimedOutError",
+    "IndexingUnavailableError",
     "InvalidPayloadError",
     "MalformedRequestError",
     "NotFoundError",
@@ -132,3 +137,72 @@ class TooManyChunksError(ApplicationError):
 
     def details_dict(self) -> Mapping[str, object]:
         return {"limit": self.limit, "actual": self.actual}
+
+
+class DocumentNotReadyError(ApplicationError):
+    """A search of a document none of whose uploads has been indexed.
+
+    `status` is what the caller acts on: `pending` — read the document again and come
+    back; `failed` — replace it. A document indexed once is never refused this way: a
+    pending or failed replacement does not take its served content away.
+    """
+
+    def __init__(self, status: str) -> None:
+        super().__init__("nothing of this document has been indexed")
+        self.status = status
+
+    def details_dict(self) -> Mapping[str, object]:
+        return {"status": self.status}
+
+
+class IndexingUnavailableError(ApplicationError):
+    """The task queue did not take an upload's indexing: the broker is unreachable, or
+    did not confirm in time. Raised by `IndexingQueue.enqueue` inside the upload's
+    transaction, which it rolls back — nothing is stored, and repeating is safe.
+
+    Empty `details`: the remedy is to repeat the request, which no parameter refines.
+    """
+
+    def __init__(self) -> None:
+        super().__init__("the task queue is unavailable")
+
+
+class IndexingTimedOutError(ApplicationError):
+    """One indexing run took longer than `INDEXING_TIME_LIMIT`. Recorded as an upload's
+    `failure`, never answered: the run checks its own clock between steps."""
+
+    def __init__(self, limit_seconds: int) -> None:
+        super().__init__("indexing ran out of time")
+        self.limit_seconds = limit_seconds
+
+    def details_dict(self) -> Mapping[str, object]:
+        return {"limit_seconds": self.limit_seconds}
+
+
+class IndexingAttemptsExhaustedError(ApplicationError):
+    """The indexing of one upload started `MAX_INDEXING_ATTEMPTS` times and never finished
+    — the worker kept being killed under it. Recorded as an upload's `failure`."""
+
+    def __init__(self, attempts: int) -> None:
+        super().__init__("indexing never finished")
+        self.attempts = attempts
+
+    def details_dict(self) -> Mapping[str, object]:
+        return {"attempts": self.attempts}
+
+
+UPLOAD_FAILURES: tuple[type[ApplicationError], ...] = (
+    DocumentParseError,
+    EmptyDocumentError,
+    ParsedTextTooLargeError,
+    TooManyChunksError,
+    IndexingTimedOutError,
+    IndexingAttemptsExhaustedError,
+)
+"""What an upload the request accepted can end `failed` with, besides `InternalError`.
+
+The second half of the contract, closed the same way as the first (`ERROR_CONTRACT`): the
+refusals the pipeline raises, and the two the worker raises itself. A failure recorded
+with any other identity would be one no caller was told about — whatever else ends a run
+is recorded as `InternalError`, with its reason in the log alone.
+"""

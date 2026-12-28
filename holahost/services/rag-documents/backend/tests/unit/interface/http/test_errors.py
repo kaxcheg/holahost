@@ -13,11 +13,10 @@ import pytest
 from holahost_http import ErrorAnswers, InvalidPayloadError, NotFoundError, PlatformError, Scope
 
 from application.exceptions import (
+    UPLOAD_FAILURES,
     ApplicationError,
-    DocumentParseError,
-    EmptyDocumentError,
-    ParsedTextTooLargeError,
-    TooManyChunksError,
+    DocumentNotReadyError,
+    IndexingUnavailableError,
     UnsupportedMediaTypeError,
     UploadTooLargeError,
 )
@@ -28,12 +27,10 @@ from interface.http.errors import ERROR_CONTRACT, SILENT_500_TYPES
 _STATUSES: dict[type[PlatformError], int] = {
     UnsupportedMediaTypeError: 415,
     InvalidPayloadError: 422,
-    DocumentParseError: 422,
     UploadTooLargeError: 413,
-    ParsedTextTooLargeError: 422,
-    EmptyDocumentError: 422,
-    TooManyChunksError: 422,
     NotFoundError: 404,
+    DocumentNotReadyError: 409,
+    IndexingUnavailableError: 503,
 }
 
 
@@ -68,9 +65,15 @@ class TestTheContract:
         }
 
     def test_two_errors_may_share_a_status_and_stay_distinguishable(self) -> None:
-        # `TooManyChunksError` and `ParsedTextTooLargeError` are both 422; the identity,
-        # not the status, is what a consumer branches on.
-        assert ERROR_CONTRACT[TooManyChunksError] == ERROR_CONTRACT[ParsedTextTooLargeError]
+        # `UnsupportedMediaTypeError` and `InvalidPayloadError` both refuse an upload; the
+        # identity, not the status, is what a consumer branches on.
+        assert ERROR_CONTRACT[InvalidPayloadError] == 422
+        assert UnsupportedMediaTypeError(allowed=()).code != InvalidPayloadError("name").code
+
+    def test_no_failure_of_an_upload_is_answered_by_a_request(self) -> None:
+        # The worker finds them, after the response: they arrive in the document's
+        # `failure`, never as a status.
+        assert not set(UPLOAD_FAILURES) & set(ERROR_CONTRACT)
 
     def test_an_error_this_service_never_published_is_internal(self, answers: ErrorAnswers) -> None:
         class Unpublished(ApplicationError):

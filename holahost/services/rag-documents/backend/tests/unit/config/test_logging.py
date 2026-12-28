@@ -32,6 +32,23 @@ class TestTheServicesOwnFields:
             stage_ms={"parse": 1.0, "chunk": 2.0, "embed": 3.0, "persist": 4.0},
         )
 
+    def test_a_task_run_s_own_fields_are_accepted(self) -> None:
+        configure_logging()
+
+        log_event(
+            "op_completed",
+            request_id="r-1",
+            sub="guest-reply-cli",
+            route="TASK index_document",
+            outcome="success",
+            duration_ms=4100.0,
+            document_id="8f14e45f-ceea-467a-9f0a-1c2d3e4f5a6b",
+            version=2,
+            attempt=1,
+            chunk_count=128,
+            stage_ms={"parse": 1.0, "chunk": 2.0, "embed": 3.0, "persist": 4.0},
+        )
+
     def test_sensitive_fields_are_refused(self) -> None:
         """The four fields that must never be logged. None is declared, so each raises —
         the point being that the protection is structural: nothing here inspects a value.

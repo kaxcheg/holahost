@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -23,6 +24,8 @@ DOCUMENTS = "/api/rag-documents/documents"
 DOCUMENT = f"{DOCUMENTS}/{DOCUMENT_ID}"
 SEARCH = f"{DOCUMENT}/search"
 GENERATE = "/api/llm-client/generate"
+ACCEPTED = 202
+"""What an upload — a create or a replace — is answered with: stored, not yet indexed."""
 
 
 def origin(httpserver: HTTPServer) -> str:
@@ -33,15 +36,50 @@ def envelope(code: str, message: str = "", details: dict[str, Any] | None = None
     return {"error": {"code": code, "message": message, "details": details or {}}}
 
 
-def created(chunk_count: int = 3) -> dict[str, Any]:
+def document(
+    status: str = "indexed", *, chunk_count: int = 3, failure: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """The document's representation, as create, replace and a read answer with it."""
     return {
         "document_id": DOCUMENT_ID,
         "name": "guidebook.md",
         "mime_type": "text/markdown",
         "chunk_count": chunk_count,
+        "status": status,
+        "failure": failure,
         "created_at": "2026-09-28T12:00:00Z",
         "updated_at": "2026-09-28T12:00:00Z",
     }
+
+
+def accepted(chunk_count: int = 0) -> dict[str, Any]:
+    """An upload just accepted: a first one serves no chunks yet, a replacement the previous
+    content's."""
+    return document("pending", chunk_count=chunk_count)
+
+
+def failed(
+    code: str, details: dict[str, Any] | None = None, *, chunk_count: int = 0
+) -> dict[str, Any]:
+    """An upload the service could not index — with no message: the code and details are all."""
+    return document(
+        "failed", chunk_count=chunk_count, failure={"code": code, "details": details or {}}
+    )
+
+
+@dataclass
+class FakeTime:
+    """The waits' clock: a pause is recorded instead of slept, and moves the clock by itself."""
+
+    now: float = 0.0
+    pauses: list[float] = field(default_factory=list)
+
+    def sleep(self, seconds: float) -> None:
+        self.pauses.append(seconds)
+        self.now += seconds
+
+    def clock(self) -> float:
+        return self.now
 
 
 def hits(*texts: str) -> dict[str, Any]:

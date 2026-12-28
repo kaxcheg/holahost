@@ -26,7 +26,8 @@ from holahost_http.testing import AsgiClient
 from tests._support.django import build_views_app
 
 from application.exceptions import (
-    TooManyChunksError,
+    DocumentNotReadyError,
+    IndexingUnavailableError,
     UnsupportedMediaTypeError,
     UploadTooLargeError,
 )
@@ -59,20 +60,18 @@ class TestTheContract:
         for path, error in [
             ("/upload-too-large", UploadTooLargeError),
             ("/unsupported-media-type", UnsupportedMediaTypeError),
-            ("/too-many-chunks", TooManyChunksError),
+            ("/not-ready", DocumentNotReadyError),
+            ("/indexing-unavailable", IndexingUnavailableError),
             ("/not-found", NotFoundError),
         ]:
             response = client.get(path)
             assert response.status_code == ERROR_CONTRACT[error], path
             assert response.json()["error"]["code"] == error.__name__, path
 
-    def test_two_errors_may_share_a_status_and_stay_distinguishable(
-        self, client: AsgiClient
-    ) -> None:
-        # `TooManyChunksError` and `ParsedTextTooLargeError` are both 422; the identity,
-        # not the status, is what a consumer branches on.
-        assert client.get("/too-many-chunks").status_code == 422
-        assert client.get("/too-many-chunks").json()["error"]["code"] == "TooManyChunksError"
+    def test_a_document_not_ready_tells_its_status(self, client: AsgiClient) -> None:
+        response = client.get("/not-ready")
+
+        assert response.json()["error"]["details"] == {"status": "pending"}
 
     def test_details_reach_the_caller(self, client: AsgiClient) -> None:
         response = client.get("/upload-too-large")

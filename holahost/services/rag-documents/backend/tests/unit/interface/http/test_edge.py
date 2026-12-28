@@ -120,9 +120,13 @@ class TestBucketMapping:
         # Buckets split by what the operation costs, not by the verb.
         assert bucket_for("POST", f"{_DOCUMENTS}/doc-1/search") == "read"
 
-    def test_get_and_delete_are_reads(self) -> None:
-        assert bucket_for("GET", f"{_DOCUMENTS}/doc-1") == "read"
+    def test_delete_is_a_read(self) -> None:
         assert bucket_for("DELETE", f"{_DOCUMENTS}/doc-1") == "read"
+
+    def test_reading_a_document_has_a_bucket_of_its_own(self) -> None:
+        # What the two-phase contract makes a caller repeat: following uploads must not
+        # spend what it has for searching.
+        assert bucket_for("GET", f"{_DOCUMENTS}/doc-1") == "status"
 
     def test_health_is_not_limited(self) -> None:
         assert bucket_for("GET", HEALTH_PATH) is None

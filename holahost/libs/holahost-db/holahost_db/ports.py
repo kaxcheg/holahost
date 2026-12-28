@@ -35,8 +35,8 @@ class UnitOfWork(Protocol):
 
         Raises:
             StorageUnavailableError: the database is unreachable or timed out.
-            ConcurrentUpdateError: deadlock, serialization failure, or a lock-wait
-                timeout — the transaction was rolled back by the database.
+            ConcurrentUpdateError: deadlock, serialization failure, or a lock-wait or
+                statement timeout — the transaction was rolled back by the database.
             IntegrityError: a stored invariant was violated (internal defect).
         """
         ...

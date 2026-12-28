@@ -1,9 +1,11 @@
-"""What a process does before it builds its application, whichever web stack it serves.
+"""What a process does before it serves, whichever web stack the image carries and
+whichever of its processes it is.
 
-Both entry points — `bootstrap_fastapi.py` and `bootstrap_django.py` — fetch
-the same secret and load the same embedding model, because neither is a property of the
-framework. Each then adds what is its own: its database handle and the check on it, and
-its application factory.
+Every entry point — the application's `bootstrap_fastapi.py` and `bootstrap_django.py`, the
+worker's `worker_fastapi.py` and `worker_django.py` — fetches the same secret and loads the
+same embedding model, because neither is a property of the framework or of the process.
+Each then adds what is its own: its database handle and the check on it, and its
+application.
 """
 
 from __future__ import annotations
@@ -13,7 +15,7 @@ from typing import cast
 
 from domain.value_objects.embedding import EMBEDDING_DIM
 from infrastructure.embedding.fastembed_embedding_model import FastembedEmbeddingModel
-from interface.http.singletons import get_embedding_model, get_settings
+from interface.singletons import get_embedding_model, get_settings
 
 
 def fetch_password_if_needed() -> None:

@@ -21,13 +21,21 @@ from __future__ import annotations
 
 import datetime
 import uuid
+from typing import Any
 
 from django.db import models
 from django.db.models import F, Q
 from django.db.models.expressions import RawSQL
 from pgvector.django import VectorField
 
+from domain.value_objects.document_status import DocumentStatus
 from domain.value_objects.embedding import EMBEDDING_DIM
+
+# The statuses as the CHECK below lists them: the domain's, in its order. The migration
+# that created the constraint spells them out — a migration records the schema of its own
+# release — so a status added to `DocumentStatus` makes `makemigrations` write a new one,
+# and `test_migration_stacks.py` holds the database to the domain.
+_STATUSES = ", ".join(f"'{status}'" for status in DocumentStatus)
 
 
 def _check(sql: str) -> RawSQL:
@@ -51,6 +59,17 @@ class DocumentRow(models.Model):
     chunk_count: models.IntegerField[int, int] = models.IntegerField()
     created_at: models.DateTimeField[datetime.datetime, datetime.datetime] = models.DateTimeField()
     updated_at: models.DateTimeField[datetime.datetime, datetime.datetime] = models.DateTimeField()
+    # The state of the document's last upload. Added by a later migration, hence last, and
+    # with defaults in the database (`db_default`, not `default`): a rollout migrates before
+    # the new containers start, and until then the previous release keeps inserting rows
+    # that do not name these columns — `indexed`, `1` and `0` are what such a row means.
+    status: models.TextField[str, str] = models.TextField(db_default=DocumentStatus.INDEXED.value)
+    version: models.IntegerField[int, int] = models.IntegerField(db_default=1)
+    attempts: models.IntegerField[int, int] = models.IntegerField(db_default=0)
+    failure_code: models.TextField[str | None, str | None] = models.TextField(null=True)
+    failure_details: models.JSONField[dict[str, Any] | None, dict[str, Any] | None] = (
+        models.JSONField(null=True)
+    )
 
     class Meta:
         db_table = "documents"
@@ -59,10 +78,31 @@ class DocumentRow(models.Model):
                 condition=_check("btrim(name) <> ''"), name="documents_name_not_blank"
             ),
             models.CheckConstraint(
-                condition=Q(chunk_count__gte=1), name="documents_chunk_count_positive"
+                condition=Q(chunk_count__gte=0), name="documents_chunk_count_non_negative"
             ),
             models.CheckConstraint(
                 condition=Q(updated_at__gte=F("created_at")), name="documents_updated_not_before"
+            ),
+            models.CheckConstraint(
+                condition=_check(f"status IN ({_STATUSES})"),
+                name="documents_status_known",
+            ),
+            models.CheckConstraint(
+                condition=_check(f"status <> '{DocumentStatus.INDEXED}' OR chunk_count >= 1"),
+                name="documents_indexed_has_chunks",
+            ),
+            # A failure with nothing to detail stores '{}' in `failure_details`, not NULL:
+            # NULL means "not failed".
+            models.CheckConstraint(
+                condition=_check(
+                    f"(status = '{DocumentStatus.FAILED}') = (failure_code IS NOT NULL)"
+                    " AND (failure_code IS NULL) = (failure_details IS NULL)"
+                ),
+                name="documents_failure_iff_failed",
+            ),
+            models.CheckConstraint(condition=Q(version__gte=1), name="documents_version_positive"),
+            models.CheckConstraint(
+                condition=Q(attempts__gte=0), name="documents_attempts_non_negative"
             ),
         )
         indexes = (models.Index(fields=["owner_subject"], name="idx_documents_owner_subject"),)
@@ -100,3 +140,31 @@ class ChunkRow(models.Model):
             models.UniqueConstraint(fields=["document", "idx"], name="chunks_document_idx_uniq"),
         )
         indexes = (models.Index(fields=["document"], name="idx_chunks_document_id"),)
+
+
+class DocumentSourceRow(models.Model):
+    """An uploaded file, one row per upload that is still of use: the upload whose content
+    is served, and the one waiting to be indexed — at most two per document."""
+
+    # The table's key is the pair, as it is for the FastAPI stack: no surrogate column.
+    pk = models.CompositePrimaryKey("document_id", "version")
+    # As `ChunkRow.document`: no constraint and no index from Django, `DO_NOTHING` on
+    # delete — the migration adds the foreign key in SQL, cascading in the database.
+    document: models.ForeignKey[DocumentRow, DocumentRow] = models.ForeignKey(
+        DocumentRow,
+        on_delete=models.DO_NOTHING,
+        db_constraint=False,
+        db_index=False,
+        related_name="sources",
+    )
+    version: models.IntegerField[int, int] = models.IntegerField()
+    mime_type: models.TextField[str, str] = models.TextField()
+    content: models.BinaryField[bytes, bytes | memoryview] = models.BinaryField()
+
+    class Meta:
+        db_table = "document_sources"
+        constraints = (
+            models.CheckConstraint(
+                condition=Q(version__gte=1), name="document_sources_version_positive"
+            ),
+        )

@@ -88,6 +88,8 @@ _PUBLISHED: list[tuple[int, str, dict[str, object], type[GuestReplyError]]] = [
         RequestRejectedError,
     ),
     (409, "DuplicateRequestError", {"state": "in_flight"}, RequestRejectedError),
+    (409, "DocumentNotReadyError", {"status": "pending"}, RequestRejectedError),
+    (503, "IndexingUnavailableError", {}, ServiceUnreachableError),
     (
         429,
         "BudgetExhaustedError",
@@ -145,6 +147,43 @@ class TestRefusals:
         )
         with pytest.raises(ServiceUnreachableError, match="minter"):
             _fetch(_documents(httpserver, http))
+
+    def test_503_on_an_upload_is_a_queue_out_of_reach_not_the_tokens(
+        self, httpserver: HTTPServer, http: httpx.Client
+    ) -> None:
+        httpserver.expect_request(_URL).respond_with_json(
+            envelope("IndexingUnavailableError", "indexing unavailable"), status=503
+        )
+        with pytest.raises(ServiceUnreachableError) as error:
+            _fetch(_documents(httpserver, http))
+        assert error.value.code == "IndexingUnavailableError"
+        message = error.value.message
+        assert "cannot queue the upload" in message
+        assert "nothing was stored" in message
+        assert "try again" in message
+        assert "minter" not in message
+
+    @pytest.mark.parametrize(
+        ("status", "message"),
+        [
+            ("pending", "the document is not indexed yet"),
+            ("failed", "the document could not be indexed"),
+        ],
+    )
+    def test_409_on_a_document_not_indexed_says_which_way(
+        self, httpserver: HTTPServer, http: httpx.Client, status: str, message: str
+    ) -> None:
+        httpserver.expect_request(_URL).respond_with_json(
+            envelope("DocumentNotReadyError", "document not ready", {"status": status}),
+            status=409,
+        )
+        with pytest.raises(RequestRejectedError) as error:
+            _fetch(_documents(httpserver, http))
+        assert error.value.message == message
+        assert (error.value.code, error.value.details) == (
+            "DocumentNotReadyError",
+            {"status": status},
+        )
 
     def test_a_404_without_the_envelope_is_not_a_missing_document(
         self, httpserver: HTTPServer, http: httpx.Client

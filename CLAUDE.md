@@ -54,14 +54,4 @@ Every port method lists the exceptions it may raise. This is part of the contrac
   propagate must be visible in the spec or a comment rather than look like an oversight;
 - vendor driver errors never reach the application layer — they are translated into the contract's types.
 
-A type is introduced if and only if the caller reacts to it **differently**. By this criterion storage failures
-yield three types, not one:
-
-| Type | What it is | Caller's reaction |
-|---|---|---|
-| `StorageUnavailableError` | connection lost, timeout, DB not responding | retrying within the request is pointless — propagate |
-| `ConcurrentUpdateError` | deadlock, serialization failure, lock wait timeout expired | the transaction was rolled back — **retry it** a bounded number of times, then propagate |
-| `IntegrityError` | uniqueness, foreign key or `CHECK` violation | a defect: invariants or locking should have prevented it earlier. Do not retry — propagate |
-
-If a key conflict is a normal scenario (redelivery, idempotent insert), it is resolved by the **implementation**
-(`ON CONFLICT`), not by exception handling in the caller.
+A type is introduced if and only if the caller reacts to it **differently**.

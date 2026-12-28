@@ -11,15 +11,19 @@
 # rather than in the shared file makes "published only in dev" structural instead of dependent on
 # every environment's .env remembering not to set HOST_PORT.
 #
-# Second, undoing the `awslogs` driver. Dev has no AWS credentials and no log group, and
-# the driver is not best-effort: Docker refuses to start a container it cannot attach to,
-# so leaving it on would break `make dev-up` outright rather than degrade. `json-file` is
-# Docker's own default, restated explicitly so `docker logs` and `make dev-logs` keep
-# working — and stated here rather than by leaving the shared file undecided, because on
-# staging/prod the driver has to be on by default, not by an .env remembering to set it.
+# Second, undoing the `awslogs` driver, on both containers that use it — the application and
+# the worker. Dev has no AWS credentials and no log group, and the driver is not best-effort:
+# Docker refuses to start a container it cannot attach to, so leaving it on would break
+# `make dev-up` outright rather than degrade. `json-file` is Docker's own default, restated
+# explicitly so `docker logs` and `make dev-logs` keep working — and stated here rather than
+# by leaving the shared file undecided, because on staging/prod the driver has to be on by
+# default, not by an .env remembering to set it.
 services:
   api:
     ports:
       - "${HOST_PORT:-8080}:8080"
+    logging:
+      driver: json-file
+  worker:
     logging:
       driver: json-file

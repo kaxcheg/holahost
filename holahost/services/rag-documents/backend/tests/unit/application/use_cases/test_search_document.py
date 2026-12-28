@@ -15,12 +15,14 @@ from tests._support.fakes import (
 )
 
 from application.dto.search import SearchCmd
-from application.exceptions import InvalidPayloadError, NotFoundError
+from application.exceptions import DocumentNotReadyError, InvalidPayloadError, NotFoundError
 from application.ports.vector import SearchHit, SimilarityScore
 from application.use_cases.search_document import SearchDocumentUseCase
 from domain.value_objects.chunk_id import ChunkId
 from domain.value_objects.document_id import DocumentId
+from domain.value_objects.document_status import DocumentStatus
 from domain.value_objects.embedding import Embedding
+from domain.value_objects.indexing_failure import IndexingFailure
 from domain.value_objects.owner_subject import OwnerSubject
 from domain.value_objects.page_number import PageNumber
 
@@ -29,6 +31,14 @@ from domain.value_objects.page_number import PageNumber
 SEARCH_TOP_K = 5
 SIMILARITY_THRESHOLD = 0.30
 MAX_QUERY_LENGTH = 4000
+
+# A search reads twice without a lock — the ownership check, then the vector query — and
+# accepts that the two see different snapshots (README, "READ COMMITTED is enough").
+SEARCH_UNLOCKED_READS = 2
+
+
+def _search_uow() -> FakeUnitOfWork:
+    return FakeUnitOfWork(unlocked_reads=SEARCH_UNLOCKED_READS)
 
 
 def _uc(
@@ -47,7 +57,7 @@ def _uc(
         embedder=embedder or FakeEmbeddingModel(make_embedding()),
         vector_search=vector_search or FakeVectorSearch(),
         owner_scope=owner_scope or FakeOwnerScope(),
-        uow=uow or FakeUnitOfWork(),
+        uow=uow or _search_uow(),
         top_k=top_k,
         similarity_threshold=similarity_threshold,
         max_query_length=max_query_length,
@@ -132,15 +142,14 @@ class TestSearchDocumentUseCase:
         assert captured == {"k": 11, "threshold": 0.99}
 
 
-class TestOneTransactionOneSnapshot:
-    """The ownership check and the search share a transaction — see the use case's
-    `:raises NotFoundError:`. Two transactions cost two pool checkouts and two owner
-    bindings per search, and left a document deleted between them answering
-    `200 {"chunks": []}` instead of `404`."""
+class TestOneTransaction:
+    """The ownership check and the search share a transaction: two would cost two pool
+    checkouts and two owner bindings per search. Still two statements, so two snapshots —
+    see the use case's `:raises NotFoundError:`."""
 
     def test_both_reads_run_in_one_transaction(self) -> None:
         existing = make_document(owner="user-123")
-        uow = FakeUnitOfWork()
+        uow = _search_uow()
         owner_scope = FakeOwnerScope()
         cmd = SearchCmd(document_id=str(existing.id), owner="user-123", query="q")
 
@@ -151,7 +160,7 @@ class TestOneTransactionOneSnapshot:
         assert owner_scope.bound == [OwnerSubject("user-123")]
 
     def test_missing_document_rolls_the_transaction_back(self) -> None:
-        uow = FakeUnitOfWork()
+        uow = _search_uow()
         cmd = SearchCmd(document_id=str(uuid.uuid4()), owner="user-123", query="q")
 
         with pytest.raises(NotFoundError):
@@ -164,7 +173,7 @@ class TestQueryIsJudgedBeforeAnyWork:
     def test_invalid_query_never_reaches_the_embedder_or_storage(self) -> None:
         existing = make_document(owner="user-123")
         embedder = FakeEmbeddingModel(make_embedding())
-        uow = FakeUnitOfWork()
+        uow = _search_uow()
         cmd = SearchCmd(document_id=str(existing.id), owner="user-123", query="")
 
         with pytest.raises(InvalidPayloadError):
@@ -181,6 +190,37 @@ class TestQueryIsJudgedBeforeAnyWork:
 
         with pytest.raises(InvalidPayloadError):
             _uc(FakeDocumentsRepo()).execute(cmd)
+
+
+class TestADocumentNothingOfWhichWasIndexed:
+    """Is not searched at all: an empty list would say "nothing relevant here" about a
+    document the service has not read."""
+
+    @pytest.mark.parametrize("status", [DocumentStatus.PENDING, DocumentStatus.FAILED])
+    def test_is_refused_with_its_status(self, status: DocumentStatus) -> None:
+        failure = IndexingFailure("DocumentParseError") if status is DocumentStatus.FAILED else None
+        existing = make_document(chunk_count=0, status=status, failure=failure)
+        vector_search = FakeVectorSearch()
+
+        with pytest.raises(DocumentNotReadyError) as exc:
+            _uc(FakeDocumentsRepo([existing]), vector_search).execute(
+                SearchCmd(document_id=str(existing.id), owner="user-123", query="check-in")
+            )
+
+        assert exc.value.status == status.value
+        assert vector_search.calls == []
+
+    def test_one_indexed_once_is_searched_while_its_replacement_is_pending(self) -> None:
+        # The status alone does not decide: a pending replacement does not take the
+        # served content away.
+        existing = make_document(chunk_count=4, status=DocumentStatus.PENDING, version=2)
+        vector_search = FakeVectorSearch()
+
+        _uc(FakeDocumentsRepo([existing]), vector_search).execute(
+            SearchCmd(document_id=str(existing.id), owner="user-123", query="check-in")
+        )
+
+        assert len(vector_search.calls) == 1
 
 
 class TestSearchParametersAreInjected:

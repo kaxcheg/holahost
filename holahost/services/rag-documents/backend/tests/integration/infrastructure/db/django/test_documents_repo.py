@@ -13,19 +13,28 @@ models, which exist only once Django is set up — and `django_app` is what sets
 
 from __future__ import annotations
 
+import threading
 from typing import TYPE_CHECKING
 
 import pytest
 from holahost_django import DjangoUnitOfWork
 from holahost_http import ASGIApp
 from tests._support.builders import make_chunk, make_document_with_chunks
-from tests._support.db import AsOwner, build_test_uow, owner_transaction
+from tests._support.db import (
+    AsOwner,
+    await_blocked_advisory_lock,
+    build_test_uow,
+    owner_transaction,
+)
 
 from application.exceptions import NotFoundError
-from application.ports.exceptions import IntegrityError
+from application.ports.exceptions import ConcurrentUpdateError, IntegrityError
+from application.ports.repos import DocumentsRepo
 from domain.entities.document import Document
 from domain.value_objects.document_id import DocumentId
 from domain.value_objects.document_name import DocumentName
+from domain.value_objects.document_status import DocumentStatus
+from domain.value_objects.indexing_failure import IndexingFailure
 from domain.value_objects.mime_type import MimeType
 from domain.value_objects.owner_subject import OwnerSubject
 
@@ -33,6 +42,16 @@ if TYPE_CHECKING:
     from infrastructure.db.django.documents_repo import DjangoDocumentsRepo
 
 pytestmark = pytest.mark.integration
+
+
+def _pending_document(*, owner: str) -> Document:
+    """A new document, as the request that accepts an upload builds it: no chunks yet."""
+    return Document.create(
+        DocumentId.new(),
+        OwnerSubject(owner),
+        DocumentName("Guidebook.pdf"),
+        MimeType("application/pdf"),
+    )
 
 
 @pytest.fixture
@@ -103,7 +122,23 @@ def test_get_by_wrong_owner_returns_none(repo: DjangoDocumentsRepo, as_owner: As
     assert fetched is None
 
 
-def test_update_rename_only_leaves_chunks_untouched(
+def test_a_pending_document_is_stored_with_no_chunks(
+    uow: DjangoUnitOfWork, repo: DjangoDocumentsRepo, as_owner: AsOwner
+) -> None:
+    document = _pending_document(owner="user-1")
+    with as_owner("user-1"):
+        repo.add(document)
+
+    with as_owner("user-1"):
+        fetched = repo.get(document.id)
+        assert fetched is not None
+        assert fetched.status is DocumentStatus.PENDING
+        assert (fetched.version, fetched.attempts, fetched.chunk_count) == (1, 0, 0)
+        assert fetched.failure is None
+        assert _chunk_count(uow, document.id) == 0
+
+
+def test_update_without_chunks_leaves_them_untouched(
     uow: DjangoUnitOfWork, repo: DjangoDocumentsRepo, as_owner: AsOwner
 ) -> None:
     document = make_document_with_chunks(owner="user-1", name="Original.pdf", chunk_count=2)
@@ -113,14 +148,17 @@ def test_update_rename_only_leaves_chunks_untouched(
     with as_owner("user-1"):
         fetched = repo.get(document.id, lock=True)
         assert fetched is not None
-        assert fetched.chunks is None  # matches ReplaceDocumentUseCase's real pattern
-        fetched.rename(DocumentName("Renamed.pdf"))
+        assert fetched.chunks is None  # what a read returns, and what `submit` leaves
+        fetched.submit(DocumentName("Renamed.pdf"))
         repo.update(fetched)
 
     with as_owner("user-1"):
         refetched = repo.get(document.id)
         assert refetched is not None
         assert refetched.name.value == "Renamed.pdf"
+        assert refetched.status is DocumentStatus.PENDING
+        assert refetched.version == 2
+        # What a search serves is as it was: the new upload has not been indexed.
         assert refetched.chunk_count == 2
         assert _chunk_count(uow, document.id) == 2
 
@@ -136,15 +174,94 @@ def test_update_replaces_chunks_when_given(
     with as_owner("user-1"):
         fetched = repo.get(document.id, lock=True)
         assert fetched is not None
-        fetched.replace_content(MimeType("text/plain"), new_chunks)
+        fetched.submit()
+        fetched.complete(fetched.version, MimeType("text/plain"), new_chunks)
         repo.update(fetched)
 
     with as_owner("user-1"):
         refetched = repo.get(document.id)
         assert refetched is not None
+        assert refetched.status is DocumentStatus.INDEXED
         assert refetched.mime_type.value == "text/plain"
         assert refetched.chunk_count == 3
         assert _chunk_count(uow, document.id) == 3
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        IndexingFailure("TooManyChunksError", {"limit": 500, "actual": 731}),
+        IndexingFailure("DocumentParseError"),  # no details: stored as '{}', not NULL
+    ],
+)
+def test_a_failed_upload_roundtrips_with_its_reason(
+    repo: DjangoDocumentsRepo, as_owner: AsOwner, failure: IndexingFailure
+) -> None:
+    document = _pending_document(owner="user-1")
+    with as_owner("user-1"):
+        repo.add(document)
+
+    with as_owner("user-1"):
+        fetched = repo.get(document.id, lock=True)
+        assert fetched is not None
+        fetched.start_attempt(fetched.version)
+        fetched.fail(fetched.version, failure)
+        repo.update(fetched)
+
+    with as_owner("user-1"):
+        refetched = repo.get(document.id)
+    assert refetched is not None
+    assert refetched.status is DocumentStatus.FAILED
+    assert refetched.attempts == 1
+    assert refetched.failure == failure
+
+
+def test_a_new_upload_clears_the_stored_failure(
+    repo: DjangoDocumentsRepo, as_owner: AsOwner
+) -> None:
+    document = _pending_document(owner="user-1")
+    document.fail(document.version, IndexingFailure("EmptyDocumentError", {"min_chars": 200}))
+    with as_owner("user-1"):
+        repo.add(document)
+
+    with as_owner("user-1"):
+        fetched = repo.get(document.id, lock=True)
+        assert fetched is not None
+        fetched.submit()
+        repo.update(fetched)
+
+    with as_owner("user-1"):
+        refetched = repo.get(document.id)
+    assert refetched is not None
+    assert refetched.status is DocumentStatus.PENDING
+    assert refetched.failure is None
+
+
+def test_chunks_are_inserted_in_batches_and_none_is_lost(
+    monkeypatch: pytest.MonkeyPatch,
+    uow: DjangoUnitOfWork,
+    repo: DjangoDocumentsRepo,
+    as_owner: AsOwner,
+) -> None:
+    """A batch far smaller than the document, so the last one is partial: five chunks in
+    batches of two are three statements, and all five rows."""
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    from infrastructure.db.django import documents_repo as documents_repo_module
+
+    monkeypatch.setattr(documents_repo_module, "CHUNK_INSERT_BATCH", 2)
+    document = make_document_with_chunks(owner="user-1", chunk_count=5)
+
+    with as_owner("user-1"), CaptureQueriesContext(connection) as queries:
+        repo.add(document)
+
+    chunk_inserts = [q for q in queries.captured_queries if 'INSERT INTO "chunks"' in q["sql"]]
+    assert len(chunk_inserts) == 3
+    with as_owner("user-1"), uow.connection().cursor() as cursor:
+        cursor.execute("SELECT idx FROM chunks WHERE document_id = %s", [document.id])
+        indexes = sorted(row[0] for row in cursor.fetchall())
+    assert indexes == [0, 1, 2, 3, 4]
 
 
 def test_update_by_wrong_owner_raises_not_found(
@@ -162,6 +279,10 @@ def test_update_by_wrong_owner_raises_not_found(
         name=DocumentName("Hacked.pdf"),
         mime_type=victim_document.mime_type,
         chunk_count=victim_document.chunk_count,
+        status=victim_document.status,
+        failure=victim_document.failure,
+        version=victim_document.version,
+        attempts=victim_document.attempts,
         created_at=victim_document.created_at,
         updated_at=victim_document.updated_at,
     )
@@ -205,16 +326,269 @@ def test_delete_by_owner_removes_it_and_cascades_chunks(
     assert fetched is None
 
 
-def test_lock_true_takes_a_row_lock(repo: DjangoDocumentsRepo, as_owner: AsOwner) -> None:
-    """Smoke test: `lock=True` must not error and must still return the row —
-    concurrent-blocking behavior itself needs two connections and is exercised at the
-    use-case level (test_replace_document.py's retry tests), not duplicated here."""
+def test_lock_true_returns_the_document(repo: DjangoDocumentsRepo, as_owner: AsOwner) -> None:
     document = make_document_with_chunks(owner="user-1")
     with as_owner("user-1"):
         repo.add(document)
     with as_owner("user-1"):
         fetched = repo.get(document.id, lock=True)
     assert fetched is not None
+
+
+class TestTheLockIsOnTheDocumentSIdentifier:
+    """`get(lock=True)` has to wait for a transaction that is still *creating* the
+    document, so that what it then reads is final — and, for a document that exists, for
+    the transaction holding it, reading what that one committed (see the SQLAlchemy peer of
+    this class).
+
+    Here each test crosses the stacks — one creates, the other reads — because that is
+    the case the lock is for: an upload one stack's application accepted is indexed by
+    whichever stack's worker picks the task up, and the two wait on each other only if
+    they derive the same lock from the same identifier.
+    """
+
+    def test_a_sqlalchemy_read_waits_for_a_document_django_is_creating(
+        self, uow: DjangoUnitOfWork, repo: DjangoDocumentsRepo, pg_dsn: str
+    ) -> None:
+        from infrastructure.db.django.owner_scope import DjangoOwnerScope
+        from infrastructure.db.sqlalchemy.documents_repo import SqlAlchemyDocumentsRepo
+        from infrastructure.db.sqlalchemy.owner_scope import SqlAlchemyOwnerScope
+
+        document = _pending_document(owner="user-1")
+        result: list[Document | None] = []
+        errors: list[BaseException] = []
+
+        def read() -> None:
+            reader = build_test_uow(pg_dsn, pool_size=1)
+            try:
+                with reader:
+                    SqlAlchemyOwnerScope(reader).bind(OwnerSubject("user-1"))
+                    result.append(SqlAlchemyDocumentsRepo(reader).get(document.id, lock=True))
+            except Exception as error:  # handed to the test, which asserts on it
+                errors.append(error)
+            finally:
+                reader.dispose()
+
+        thread = threading.Thread(target=read)
+        uow.__enter__()
+        ended = False
+        try:
+            DjangoOwnerScope(uow).bind(OwnerSubject("user-1"))
+            repo.add(document)
+
+            thread.start()
+            # As Postgres itself reports it, not as a sleep suggests.
+            waited = await_blocked_advisory_lock(pg_dsn)
+
+            uow.__exit__(None, None, None)  # commit
+            ended = True
+        finally:
+            # Ended on every path: left open, it would hold `documents` against the
+            # `TRUNCATE` the suite cleans up with, which waits without a timeout.
+            if not ended:
+                aborted = RuntimeError("the test failed before ending the transaction")
+                uow.__exit__(RuntimeError, aborted, None)
+            if thread.ident is not None:
+                thread.join(timeout=10)
+
+        assert not thread.is_alive()
+        assert errors == []
+        assert waited, "the read did not wait for the creating transaction"
+        assert result[0] is not None
+        assert result[0].id == document.id
+
+    def test_a_django_read_waits_for_a_document_sqlalchemy_is_creating(
+        self, repo: DjangoDocumentsRepo, pg_dsn: str
+    ) -> None:
+        from django.db import connection
+
+        from infrastructure.db.django.owner_scope import DjangoOwnerScope
+        from infrastructure.db.sqlalchemy.documents_repo import SqlAlchemyDocumentsRepo
+        from infrastructure.db.sqlalchemy.owner_scope import SqlAlchemyOwnerScope
+
+        document = _pending_document(owner="user-1")
+        result: list[Document | None] = []
+        errors: list[BaseException] = []
+
+        def read() -> None:
+            # A thread of its own has a Django connection of its own, and has to give it
+            # back when it is done.
+            reader = DjangoUnitOfWork()
+            try:
+                with reader:
+                    DjangoOwnerScope(reader).bind(OwnerSubject("user-1"))
+                    result.append(repo.get(document.id, lock=True))
+            except Exception as error:  # handed to the test, which asserts on it
+                errors.append(error)
+            finally:
+                connection.close()
+
+        thread = threading.Thread(target=read)
+        creator = build_test_uow(pg_dsn, pool_size=1)
+        creator.__enter__()
+        ended = False
+        try:
+            SqlAlchemyOwnerScope(creator).bind(OwnerSubject("user-1"))
+            SqlAlchemyDocumentsRepo(creator).add(document)
+
+            thread.start()
+            # As Postgres itself reports it, not as a sleep suggests.
+            waited = await_blocked_advisory_lock(pg_dsn)
+
+            creator.__exit__(None, None, None)  # commit
+            ended = True
+        finally:
+            if not ended:
+                aborted = RuntimeError("the test failed before ending the transaction")
+                creator.__exit__(RuntimeError, aborted, None)
+            if thread.ident is not None:
+                thread.join(timeout=10)
+            creator.dispose()
+
+        assert not thread.is_alive()
+        assert errors == []
+        assert waited, "the read did not wait for the creating transaction"
+        assert result[0] is not None
+        assert result[0].id == document.id
+
+    def test_a_django_read_that_outwaits_the_lock_wait_is_a_conflict(
+        self, repo: DjangoDocumentsRepo, as_owner: AsOwner, pg_dsn: str
+    ) -> None:
+        """`lock_timeout` cuts the wait short and rolls the reader back over a conflict,
+        as under the SQLAlchemy stack."""
+        from infrastructure.db.django.owner_scope import DjangoOwnerScope
+        from infrastructure.db.sqlalchemy.documents_repo import SqlAlchemyDocumentsRepo
+        from infrastructure.db.sqlalchemy.owner_scope import SqlAlchemyOwnerScope
+
+        document = make_document_with_chunks(owner="user-1")
+        with as_owner("user-1"):
+            repo.add(document)
+
+        holder = build_test_uow(pg_dsn, pool_size=1)
+        holder.__enter__()
+        try:
+            SqlAlchemyOwnerScope(holder).bind(OwnerSubject("user-1"))
+            SqlAlchemyDocumentsRepo(holder).get(document.id, lock=True)
+            reader = DjangoUnitOfWork()
+            with pytest.raises(ConcurrentUpdateError), reader:
+                DjangoOwnerScope(reader).bind(OwnerSubject("user-1"))
+                repo.get(document.id, lock=True)
+        finally:
+            holder.__exit__(None, None, None)
+            holder.dispose()
+
+    def test_a_sqlalchemy_read_waits_for_a_document_django_holds(
+        self, uow: DjangoUnitOfWork, repo: DjangoDocumentsRepo, as_owner: AsOwner, pg_dsn: str
+    ) -> None:
+        from infrastructure.db.django.owner_scope import DjangoOwnerScope
+        from infrastructure.db.sqlalchemy.documents_repo import SqlAlchemyDocumentsRepo
+        from infrastructure.db.sqlalchemy.owner_scope import SqlAlchemyOwnerScope
+
+        document = make_document_with_chunks(owner="user-1")
+        with as_owner("user-1"):
+            repo.add(document)
+        result: list[Document | None] = []
+        errors: list[BaseException] = []
+
+        def read() -> None:
+            reader = build_test_uow(pg_dsn, pool_size=1)
+            try:
+                with reader:
+                    SqlAlchemyOwnerScope(reader).bind(OwnerSubject("user-1"))
+                    result.append(SqlAlchemyDocumentsRepo(reader).get(document.id, lock=True))
+            except Exception as error:  # handed to the test, which asserts on it
+                errors.append(error)
+            finally:
+                reader.dispose()
+
+        thread = threading.Thread(target=read)
+        uow.__enter__()
+        ended = False
+        try:
+            DjangoOwnerScope(uow).bind(OwnerSubject("user-1"))
+            _replace_under_lock(repo, document.id)
+
+            thread.start()
+            waited = await_blocked_advisory_lock(pg_dsn)
+
+            uow.__exit__(None, None, None)  # commit
+            ended = True
+        finally:
+            if not ended:
+                aborted = RuntimeError("the test failed before ending the transaction")
+                uow.__exit__(RuntimeError, aborted, None)
+            if thread.ident is not None:
+                thread.join(timeout=10)
+
+        assert not thread.is_alive()
+        assert errors == []
+        assert waited, "the read did not wait for the transaction holding the document"
+        assert result[0] is not None
+        assert (result[0].version, result[0].name) == (2, DocumentName("Renamed.pdf"))
+
+    def test_a_django_read_waits_for_a_document_sqlalchemy_holds(
+        self, repo: DjangoDocumentsRepo, as_owner: AsOwner, pg_dsn: str
+    ) -> None:
+        from django.db import connection
+
+        from infrastructure.db.django.owner_scope import DjangoOwnerScope
+        from infrastructure.db.sqlalchemy.documents_repo import SqlAlchemyDocumentsRepo
+        from infrastructure.db.sqlalchemy.owner_scope import SqlAlchemyOwnerScope
+
+        document = make_document_with_chunks(owner="user-1")
+        with as_owner("user-1"):
+            repo.add(document)
+        result: list[Document | None] = []
+        errors: list[BaseException] = []
+
+        def read() -> None:
+            # A thread of its own has a Django connection of its own, and has to give it
+            # back when it is done.
+            reader = DjangoUnitOfWork()
+            try:
+                with reader:
+                    DjangoOwnerScope(reader).bind(OwnerSubject("user-1"))
+                    result.append(repo.get(document.id, lock=True))
+            except Exception as error:  # handed to the test, which asserts on it
+                errors.append(error)
+            finally:
+                connection.close()
+
+        thread = threading.Thread(target=read)
+        holder = build_test_uow(pg_dsn, pool_size=1)
+        holder.__enter__()
+        ended = False
+        try:
+            SqlAlchemyOwnerScope(holder).bind(OwnerSubject("user-1"))
+            _replace_under_lock(SqlAlchemyDocumentsRepo(holder), document.id)
+
+            thread.start()
+            waited = await_blocked_advisory_lock(pg_dsn)
+
+            holder.__exit__(None, None, None)  # commit
+            ended = True
+        finally:
+            if not ended:
+                aborted = RuntimeError("the test failed before ending the transaction")
+                holder.__exit__(RuntimeError, aborted, None)
+            if thread.ident is not None:
+                thread.join(timeout=10)
+            holder.dispose()
+
+        assert not thread.is_alive()
+        assert errors == []
+        assert waited, "the read did not wait for the transaction holding the document"
+        assert result[0] is not None
+        assert (result[0].version, result[0].name) == (2, DocumentName("Renamed.pdf"))
+
+
+def _replace_under_lock(repo: DocumentsRepo, document_id: DocumentId) -> None:
+    """What a replacement does to a document inside its transaction: read it under lock,
+    submit a new upload under a new name, write it back."""
+    held = repo.get(document_id, lock=True)
+    assert held is not None
+    held.submit(DocumentName("Renamed.pdf"))
+    repo.update(held)
 
 
 def test_add_of_another_owner_s_document_raises_integrity_error(

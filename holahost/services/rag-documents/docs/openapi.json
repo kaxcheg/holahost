@@ -45,6 +45,57 @@
         "title": "Body_replace_document_api_rag_documents_documents__document_id__put",
         "type": "object"
       },
+      "DocumentNotReadyDetails": {
+        "additionalProperties": false,
+        "properties": {
+          "status": {
+            "description": "`pending`: read the document again and come back. `failed`: replace it.",
+            "enum": [
+              "pending",
+              "failed"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "title": "DocumentNotReadyDetails",
+        "type": "object"
+      },
+      "DocumentNotReadyErrorBody": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "const": "DocumentNotReadyError",
+            "title": "Code",
+            "type": "string"
+          },
+          "details": {
+            "$ref": "#/components/schemas/DocumentNotReadyDetails"
+          }
+        },
+        "required": [
+          "code",
+          "details"
+        ],
+        "title": "DocumentNotReadyErrorBody",
+        "type": "object"
+      },
+      "DocumentNotReadyErrorResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/DocumentNotReadyErrorBody"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "title": "DocumentNotReadyErrorResponse",
+        "type": "object"
+      },
       "DocumentParseErrorBody": {
         "additionalProperties": false,
         "properties": {
@@ -65,9 +116,10 @@
         "type": "object"
       },
       "DocumentResponse": {
-        "description": "The one document representation shared by create, replace, and read.",
+        "description": "The one document representation shared by create, replace, and read.\n\nIt says two things, and a caller must not read one as the other: `status` and\n`failure` are about the last upload; `mime_type`, `chunk_count` and `updated_at` about\nthe content a search serves.",
         "properties": {
           "chunk_count": {
+            "description": "The chunks a search serves. 0 until the first upload is indexed.",
             "title": "Chunk Count",
             "type": "integer"
           },
@@ -80,7 +132,54 @@
             "title": "Document Id",
             "type": "string"
           },
+          "failure": {
+            "anyOf": [
+              {
+                "discriminator": {
+                  "mapping": {
+                    "DocumentParseError": "#/components/schemas/DocumentParseErrorBody",
+                    "EmptyDocumentError": "#/components/schemas/EmptyDocumentErrorBody",
+                    "IndexingAttemptsExhaustedError": "#/components/schemas/IndexingAttemptsExhaustedErrorBody",
+                    "IndexingTimedOutError": "#/components/schemas/IndexingTimedOutErrorBody",
+                    "InternalError": "#/components/schemas/InternalErrorBody",
+                    "ParsedTextTooLargeError": "#/components/schemas/ParsedTextTooLargeErrorBody",
+                    "TooManyChunksError": "#/components/schemas/TooManyChunksErrorBody"
+                  },
+                  "propertyName": "code"
+                },
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/DocumentParseErrorBody"
+                  },
+                  {
+                    "$ref": "#/components/schemas/EmptyDocumentErrorBody"
+                  },
+                  {
+                    "$ref": "#/components/schemas/ParsedTextTooLargeErrorBody"
+                  },
+                  {
+                    "$ref": "#/components/schemas/TooManyChunksErrorBody"
+                  },
+                  {
+                    "$ref": "#/components/schemas/IndexingTimedOutErrorBody"
+                  },
+                  {
+                    "$ref": "#/components/schemas/IndexingAttemptsExhaustedErrorBody"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InternalErrorBody"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the last upload failed: `null` unless `status` is `failed`.",
+            "title": "Failure"
+          },
           "mime_type": {
+            "description": "The format of the content a search serves; until something is indexed, the first upload's.",
             "title": "Mime Type",
             "type": "string"
           },
@@ -88,7 +187,18 @@
             "title": "Name",
             "type": "string"
           },
+          "status": {
+            "description": "The last upload's. `pending`: read the document again, no more often than every 1 s doubling to 10 s, until it is `indexed` or `failed`.",
+            "enum": [
+              "pending",
+              "indexed",
+              "failed"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
           "updated_at": {
+            "description": "The last time the served content was swapped or the name changed.",
             "format": "date-time",
             "title": "Updated At",
             "type": "string"
@@ -99,6 +209,8 @@
           "name",
           "mime_type",
           "chunk_count",
+          "status",
+          "failure",
           "created_at",
           "updated_at"
         ],
@@ -152,18 +264,114 @@
         "title": "HealthResponse",
         "type": "object"
       },
+      "IndexingAttemptsExhaustedDetails": {
+        "additionalProperties": false,
+        "properties": {
+          "attempts": {
+            "description": "How many times the indexing started.",
+            "title": "Attempts",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "attempts"
+        ],
+        "title": "IndexingAttemptsExhaustedDetails",
+        "type": "object"
+      },
+      "IndexingAttemptsExhaustedErrorBody": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "const": "IndexingAttemptsExhaustedError",
+            "title": "Code",
+            "type": "string"
+          },
+          "details": {
+            "$ref": "#/components/schemas/IndexingAttemptsExhaustedDetails"
+          }
+        },
+        "required": [
+          "code",
+          "details"
+        ],
+        "title": "IndexingAttemptsExhaustedErrorBody",
+        "type": "object"
+      },
+      "IndexingTimedOutDetails": {
+        "additionalProperties": false,
+        "properties": {
+          "limit_seconds": {
+            "description": "How long one indexing run may take.",
+            "title": "Limit Seconds",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "limit_seconds"
+        ],
+        "title": "IndexingTimedOutDetails",
+        "type": "object"
+      },
+      "IndexingTimedOutErrorBody": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "const": "IndexingTimedOutError",
+            "title": "Code",
+            "type": "string"
+          },
+          "details": {
+            "$ref": "#/components/schemas/IndexingTimedOutDetails"
+          }
+        },
+        "required": [
+          "code",
+          "details"
+        ],
+        "title": "IndexingTimedOutErrorBody",
+        "type": "object"
+      },
+      "IndexingUnavailableErrorBody": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "const": "IndexingUnavailableError",
+            "title": "Code",
+            "type": "string"
+          },
+          "details": {
+            "$ref": "#/components/schemas/NoDetails"
+          }
+        },
+        "required": [
+          "code",
+          "details"
+        ],
+        "title": "IndexingUnavailableErrorBody",
+        "type": "object"
+      },
+      "IndexingUnavailableErrorResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/IndexingUnavailableErrorBody"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "title": "IndexingUnavailableErrorResponse",
+        "type": "object"
+      },
       "IngestErrorResponse": {
         "additionalProperties": false,
         "properties": {
           "error": {
             "discriminator": {
               "mapping": {
-                "DocumentParseError": "#/components/schemas/DocumentParseErrorBody",
-                "EmptyDocumentError": "#/components/schemas/EmptyDocumentErrorBody",
                 "InvalidPayloadError": "#/components/schemas/InvalidPayloadErrorBody",
-                "MalformedRequestError": "#/components/schemas/MalformedRequestErrorBody",
-                "ParsedTextTooLargeError": "#/components/schemas/ParsedTextTooLargeErrorBody",
-                "TooManyChunksError": "#/components/schemas/TooManyChunksErrorBody"
+                "MalformedRequestError": "#/components/schemas/MalformedRequestErrorBody"
               },
               "propertyName": "code"
             },
@@ -173,18 +381,6 @@
               },
               {
                 "$ref": "#/components/schemas/MalformedRequestErrorBody"
-              },
-              {
-                "$ref": "#/components/schemas/DocumentParseErrorBody"
-              },
-              {
-                "$ref": "#/components/schemas/ParsedTextTooLargeErrorBody"
-              },
-              {
-                "$ref": "#/components/schemas/EmptyDocumentErrorBody"
-              },
-              {
-                "$ref": "#/components/schemas/TooManyChunksErrorBody"
               }
             ],
             "title": "Error"
@@ -611,7 +807,7 @@
           "required": true
         },
         "responses": {
-          "201": {
+          "202": {
             "content": {
               "application/json": {
                 "schema": {
@@ -660,6 +856,16 @@
               }
             },
             "description": "Out of contract — see the log."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IndexingUnavailableErrorResponse"
+                }
+              }
+            },
+            "description": "The task queue is unreachable; nothing was stored. Safe to repeat."
           }
         },
         "security": [
@@ -824,7 +1030,7 @@
           "required": true
         },
         "responses": {
-          "200": {
+          "202": {
             "content": {
               "application/json": {
                 "schema": {
@@ -883,6 +1089,16 @@
               }
             },
             "description": "Out of contract — see the log."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IndexingUnavailableErrorResponse"
+                }
+              }
+            },
+            "description": "The task queue is unreachable; nothing was stored. Safe to repeat."
           }
         },
         "security": [
@@ -941,6 +1157,16 @@
               }
             },
             "description": "No such document for this owner."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocumentNotReadyErrorResponse"
+                }
+              }
+            },
+            "description": "Nothing of this document has been indexed yet."
           },
           "422": {
             "content": {

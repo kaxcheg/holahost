@@ -14,7 +14,6 @@ from application.ports.exceptions import ConcurrentUpdateError
 from application.use_cases.delete_document import DeleteDocumentUseCase
 from domain.entities.document import Document
 from domain.value_objects.document_id import DocumentId
-from domain.value_objects.owner_subject import OwnerSubject
 
 
 def _uc(
@@ -52,40 +51,27 @@ class TestDeleteDocumentUseCase:
         with pytest.raises(NotFoundError):
             uc.execute(cmd)
 
-    def test_retries_once_on_concurrent_update_then_succeeds(self) -> None:
+    def test_a_conflict_is_passed_through_at_once(self) -> None:
+        # Not retried in the request, for the reason `test_replace_document.py` gives.
         existing = make_document(owner="user-123")
 
-        class _FlakyDocumentsRepo(FakeDocumentsRepo):
+        class _Conflicting(FakeDocumentsRepo):
             def __init__(self) -> None:
                 super().__init__([existing])
-                self._locked_gets = 0
+                self.locked_gets = 0
 
             def get(self, document_id: DocumentId, *, lock: bool = False) -> Document | None:
                 if lock:
-                    self._locked_gets += 1
-                    if self._locked_gets == 1:
-                        raise ConcurrentUpdateError
-                return super().get(document_id, lock=lock)
-
-        documents_repo = _FlakyDocumentsRepo()
-        owner_scope = FakeOwnerScope()
-        uc = _uc(documents_repo, owner_scope)
-        uc.execute(DeleteDocumentCmd(document_id=str(existing.id), owner="user-123"))
-        assert documents_repo.deleted == [existing.id]
-        # The retry is a new transaction, and the scope went with the one rolled back: it is
-        # bound once per attempt, not once per call.
-        assert owner_scope.bound == [OwnerSubject("user-123")] * 2
-
-    def test_gives_up_after_two_retries(self) -> None:
-        existing = make_document(owner="user-123")
-
-        class _AlwaysConflictingDocumentsRepo(FakeDocumentsRepo):
-            def get(self, document_id: DocumentId, *, lock: bool = False) -> Document | None:
-                if lock:
+                    self.locked_gets += 1
                     raise ConcurrentUpdateError
                 return super().get(document_id, lock=lock)
 
-        documents_repo = _AlwaysConflictingDocumentsRepo([existing])
-        uc = _uc(documents_repo)
+        documents_repo = _Conflicting()
+
         with pytest.raises(ConcurrentUpdateError):
-            uc.execute(DeleteDocumentCmd(document_id=str(existing.id), owner="user-123"))
+            _uc(documents_repo).execute(
+                DeleteDocumentCmd(document_id=str(existing.id), owner="user-123")
+            )
+
+        assert documents_repo.locked_gets == 1
+        assert documents_repo.deleted == []

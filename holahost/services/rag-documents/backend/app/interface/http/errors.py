@@ -12,6 +12,9 @@ stack. Both declarations are handed to both stacks as data, the same two objects
 `RequestIdMiddleware` produces it before routing, so its status is an argument where the
 edge is assembled, and a row would be a second source for the same number.
 
+Neither has the refusals of an accepted upload (`application.exceptions.UPLOAD_FAILURES`):
+the worker finds them after the response, and they arrive in the document's `failure`.
+
 `docs/openapi.json` publishes this table: `interface/fastapi/error_schemas.py` states it as
 the response models that document is written from, and CI diffs any change.
 """
@@ -21,10 +24,8 @@ from __future__ import annotations
 from holahost_http import ErrorContract, InvalidPayloadError, NotFoundError
 
 from application.exceptions import (
-    DocumentParseError,
-    EmptyDocumentError,
-    ParsedTextTooLargeError,
-    TooManyChunksError,
+    DocumentNotReadyError,
+    IndexingUnavailableError,
     UnsupportedMediaTypeError,
     UploadTooLargeError,
 )
@@ -33,12 +34,10 @@ from domain.exceptions import DomainValidationError
 ERROR_CONTRACT: ErrorContract = {
     UnsupportedMediaTypeError: 415,
     InvalidPayloadError: 422,
-    DocumentParseError: 422,
     UploadTooLargeError: 413,
-    ParsedTextTooLargeError: 422,
-    EmptyDocumentError: 422,
-    TooManyChunksError: 422,
     NotFoundError: 404,
+    DocumentNotReadyError: 409,
+    IndexingUnavailableError: 503,
 }
 """`InvalidPayloadError` is 422 rather than 400: by RFC 9110 §15.5.1 a 400 is broken
 syntax or framing, while 422 (RFC 4918 §11.2) is a syntactically correct request whose

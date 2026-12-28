@@ -45,8 +45,14 @@ class Settings(AppRoleSettings):
     # whole integration's allowance.
     rate_limit_user_ingest: int = Field(gt=0)
     rate_limit_user_read: int = Field(gt=0)
+    rate_limit_user_status: int = Field(gt=0)
     rate_limit_service_ingest: int = Field(gt=0)
     rate_limit_service_read: int = Field(gt=0)
+    rate_limit_service_status: int = Field(gt=0)
+    # The task queue's broker, on the compose project's own network. Its credentials are
+    # fixed and not secret (spec §3.8, "The task queue"), so the URL is plain configuration,
+    # set by the compose file for both the application and the worker.
+    broker_url: str
 
     @model_validator(mode="after")
     def _validate_chunking_window(self) -> Self:

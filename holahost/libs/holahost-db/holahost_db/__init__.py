@@ -11,6 +11,7 @@ from holahost_db.connection import (
     DEFAULT_POOL_MAX_CONNECTIONS,
     DEFAULT_POOL_TIMEOUT_SECONDS,
     DEFAULT_STATEMENT_TIMEOUT_MS,
+    TRANSACTION_ISOLATION,
     session_options,
 )
 from holahost_db.driver_errors import classify_driver_error
@@ -39,6 +40,7 @@ __all__ = [
     "DEFAULT_STATEMENT_TIMEOUT_MS",
     "RLS_BYPASSED_MESSAGE",
     "ROLE_BYPASSES_RLS_QUERY",
+    "TRANSACTION_ISOLATION",
     "AppRoleSettings",
     "ConcurrentUpdateError",
     "IntegrityError",

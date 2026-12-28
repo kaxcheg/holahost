@@ -75,7 +75,10 @@ class CompositeFileParser:
     @staticmethod
     def _parse_plain_text(content: bytes) -> list[TextFragment]:
         try:
-            text = content.decode("utf-8")
+            # NUL is valid UTF-8, so the sniffer lets such a file in, and Postgres cannot
+            # store it in a text column: a chunk carrying one fails its insert on every
+            # attempt. It carries no text, so it is dropped here, before anything is counted.
+            text = content.decode("utf-8").replace("\x00", "")
         except UnicodeDecodeError as e:
             raise DocumentParseError from e
         if not text.strip():

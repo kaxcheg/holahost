@@ -14,6 +14,8 @@ from typing import Any
 from holahost_django.fields import StrictCharField
 from rest_framework import serializers
 
+from domain.value_objects.document_status import DocumentStatus
+
 
 class _UploadForm(serializers.Serializer[Any]):
     # An empty file is not refused here: it is a file the service was sent, and what is
@@ -43,6 +45,14 @@ class SearchRequestSerializer(serializers.Serializer[Any]):
     query = StrictCharField()
 
 
+class FailureSerializer(serializers.Serializer[Any]):
+    """Why an upload failed: its identity and `details`, without a message — the shape the
+    published `failure` variants describe."""
+
+    code = serializers.CharField()
+    details = serializers.DictField()
+
+
 class DocumentSerializer(serializers.Serializer[Any]):
     """The one document representation shared by create, replace, and read."""
 
@@ -50,6 +60,9 @@ class DocumentSerializer(serializers.Serializer[Any]):
     name = serializers.CharField()
     mime_type = serializers.CharField()
     chunk_count = serializers.IntegerField()
+    # The domain's values, as the FastAPI stack's `DocumentResponse` publishes them.
+    status = serializers.ChoiceField(choices=[member.value for member in DocumentStatus])
+    failure = FailureSerializer(allow_null=True)
     created_at = serializers.DateTimeField()
     updated_at = serializers.DateTimeField()
 

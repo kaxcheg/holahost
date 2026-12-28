@@ -16,22 +16,23 @@ from typing import Any
 import pytest
 from holahost_auth import TokenContext
 from holahost_http.testing import AsgiClient
-from tests._support.builders import make_document, make_embedding, make_text_fragment
+from tests._support.builders import make_document, make_embedding
 from tests._support.django import build_views_app
 from tests._support.fakes import (
+    FakeDocumentSources,
     FakeDocumentsRepo,
     FakeEmbeddingModel,
-    FakeFileParser,
+    FakeIndexingQueue,
     FakeOwnerScope,
-    FakeTextChunker,
     FakeUnitOfWork,
     FakeVectorSearch,
 )
 
+from domain.value_objects.document_status import DocumentStatus
+
 # The subject of `make_document()`'s default owner and of `FakeVectorSearch`'s ("user-123"),
 # so tests that pass no owner still resolve against the caller the views scope to.
 _TOKEN = TokenContext(subject="user-123", client_id="cli-1", roles=(), act=None)
-_LONG_ENOUGH_TEXT = "x" * 250  # > MIN_EXTRACTED_TEXT_CHARS (200), so create doesn't 422
 _HEADERS = {"X-Request-ID": "test-request-id"}
 _DEPENDENCIES = "interface.django.dependencies"
 _ABSENT = "/api/rag-documents/documents/8f14e45f-ceea-467a-9f0a-1c2d3e4f5a6b"
@@ -43,21 +44,27 @@ class _Fakes:
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self.repo = FakeDocumentsRepo()
         self.vector_search = FakeVectorSearch()
+        self.queue = FakeIndexingQueue()
+        self.queue_scopes: list[dict[str, Any]] = []
         self.uows: list[FakeUnitOfWork] = []
+        # One read without a lock per transaction, unless a test runs a use case that
+        # accepts more (`FakeUnitOfWork`).
+        self.unlocked_reads = 1
+
+        def get_indexing_queue(scope: dict[str, Any]) -> FakeIndexingQueue:
+            self.queue_scopes.append(scope)
+            return self.queue
 
         def get_uow() -> FakeUnitOfWork:
-            self.uows.append(FakeUnitOfWork())
+            self.uows.append(FakeUnitOfWork(unlocked_reads=self.unlocked_reads))
             return self.uows[-1]
 
         monkeypatch.setattr(f"{_DEPENDENCIES}.get_uow", get_uow)
         monkeypatch.setattr(f"{_DEPENDENCIES}.get_owner_scope", lambda uow: FakeOwnerScope())
         monkeypatch.setattr(f"{_DEPENDENCIES}.get_documents_repo", lambda: self.repo)
+        monkeypatch.setattr(f"{_DEPENDENCIES}.get_document_sources", lambda: FakeDocumentSources())
         monkeypatch.setattr(f"{_DEPENDENCIES}.get_vector_search", lambda: self.vector_search)
-        monkeypatch.setattr(
-            f"{_DEPENDENCIES}.get_parser",
-            lambda: FakeFileParser(fragments=[make_text_fragment(text=_LONG_ENOUGH_TEXT)]),
-        )
-        monkeypatch.setattr(f"{_DEPENDENCIES}.get_chunker", lambda: FakeTextChunker())
+        monkeypatch.setattr(f"{_DEPENDENCIES}.get_indexing_queue", get_indexing_queue)
         monkeypatch.setattr(
             f"{_DEPENDENCIES}.get_embedding_model", lambda: FakeEmbeddingModel(make_embedding())
         )
@@ -82,7 +89,9 @@ def fakes(client: AsgiClient, monkeypatch: pytest.MonkeyPatch) -> _Fakes:
 
 
 class TestCreateDocument:
-    def test_happy_path_returns_201(self, client: AsgiClient, fakes: _Fakes) -> None:
+    def test_an_accepted_upload_answers_202_pending(
+        self, client: AsgiClient, fakes: _Fakes
+    ) -> None:
         response = client.post(
             "/api/rag-documents/documents",
             files={"file": ("guide.txt", b"hello world, this is guidance content", "text/plain")},
@@ -90,7 +99,7 @@ class TestCreateDocument:
             headers=_HEADERS,
         )
 
-        assert response.status_code == 201
+        assert response.status_code == 202
         body = response.json()
         assert body["name"] == "Guidebook"
         assert set(body) == {
@@ -98,10 +107,39 @@ class TestCreateDocument:
             "name",
             "mime_type",
             "chunk_count",
+            "status",
+            "failure",
             "created_at",
             "updated_at",
         }
+        assert (body["status"], body["failure"], body["chunk_count"]) == ("pending", None, 0)
         assert [document.owner.value for document in fakes.repo.added] == ["user-123"]
+        assert [str(task[0]) for task in fakes.queue.tasks] == [body["document_id"]]
+
+    def test_the_queue_is_built_for_this_request(self, client: AsgiClient, fakes: _Fakes) -> None:
+        # From the request's scope, where the edge left the id its task carries along.
+        client.post(
+            "/api/rag-documents/documents",
+            files={"file": ("guide.txt", b"hello world", "text/plain")},
+            data={"name": "Guidebook"},
+            headers=_HEADERS,
+        )
+
+        (scope,) = fakes.queue_scopes
+        assert scope["state"]["request_id"] == "test-request-id"
+
+    def test_an_unreachable_queue_answers_503(self, client: AsgiClient, fakes: _Fakes) -> None:
+        fakes.queue.unavailable = True
+
+        response = client.post(
+            "/api/rag-documents/documents",
+            files={"file": ("guide.txt", b"hello world", "text/plain")},
+            data={"name": "Guidebook"},
+            headers=_HEADERS,
+        )
+
+        assert response.status_code == 503
+        assert response.json()["error"]["code"] == "IndexingUnavailableError"
 
     def test_the_use_case_and_the_owner_scope_share_one_unit_of_work(
         self, client: AsgiClient, fakes: _Fakes
@@ -178,6 +216,22 @@ class TestDeleteDocument:
 
 
 class TestReplaceDocument:
+    def test_an_accepted_replacement_answers_202_pending(
+        self, client: AsgiClient, fakes: _Fakes
+    ) -> None:
+        document = make_document(chunk_count=4)
+        fakes.repo = FakeDocumentsRepo(documents=[document])
+
+        response = client.put(
+            f"/api/rag-documents/documents/{document.id}",
+            files={"file": ("guide.txt", b"hello world", "text/plain")},
+            headers=_HEADERS,
+        )
+
+        assert response.status_code == 202
+        assert (response.json()["status"], response.json()["chunk_count"]) == ("pending", 4)
+        assert [task[1] for task in fakes.queue.tasks] == [2]
+
     def test_not_found_returns_404(self, client: AsgiClient, fakes: _Fakes) -> None:
         response = client.put(
             _ABSENT, files={"file": ("guide.txt", b"hello world", "text/plain")}, headers=_HEADERS
@@ -195,6 +249,7 @@ class TestSearchDocument:
     def test_a_found_document_answers_its_chunks(self, client: AsgiClient, fakes: _Fakes) -> None:
         document = make_document()
         fakes.repo = FakeDocumentsRepo(documents=[document])
+        fakes.unlocked_reads = 2  # the ownership check and the vector query, accepted
 
         response = client.post(
             f"/api/rag-documents/documents/{document.id}/search",
@@ -206,6 +261,21 @@ class TestSearchDocument:
         assert response.json() == {"chunks": []}
         # The knobs reach the use case from the settings provider and nowhere else.
         assert fakes.vector_search.calls == [(document.id, 5, 0.3)]
+
+    def test_a_document_nothing_of_which_was_indexed_answers_409(
+        self, client: AsgiClient, fakes: _Fakes
+    ) -> None:
+        document = make_document(chunk_count=0, status=DocumentStatus.PENDING)
+        fakes.repo = FakeDocumentsRepo(documents=[document])
+
+        response = client.post(
+            f"/api/rag-documents/documents/{document.id}/search",
+            json={"query": "check-in"},
+            headers=_HEADERS,
+        )
+
+        assert response.status_code == 409
+        assert response.json()["error"]["details"] == {"status": "pending"}
 
 
 class TestWhatAViewAnswersOnlyWhenAsked:

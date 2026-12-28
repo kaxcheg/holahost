@@ -12,9 +12,12 @@ from application.dto.documents import (
     CreateDocumentCmd,
     DeleteDocumentCmd,
     DocumentView,
+    FailureView,
     GetDocumentCmd,
     ReplaceDocumentCmd,
 )
+from domain.value_objects.document_status import DocumentStatus
+from domain.value_objects.indexing_failure import IndexingFailure
 
 
 class TestCreateDocumentCmd:
@@ -56,6 +59,26 @@ class TestDocumentView:
         assert view.chunk_count == 3
         assert view.created_at == document.created_at
         assert view.updated_at == document.updated_at
+        assert view.status == "indexed"
+        assert view.failure is None
+
+    def test_carries_the_last_upload_s_status_and_failure(self) -> None:
+        # Primitives only past the use case's boundary: the status as its wire value,
+        # the failure as an identity and a plain mapping.
+        document = make_document(
+            chunk_count=3,
+            status=DocumentStatus.FAILED,
+            failure=IndexingFailure("TooManyChunksError", {"limit": 500, "actual": 712}),
+            version=2,
+        )
+
+        view = DocumentView.of(document)
+
+        assert view.status == "failed"
+        assert view.failure == FailureView(
+            code="TooManyChunksError", details={"limit": 500, "actual": 712}
+        )
+        assert type(view.failure.details) is dict
 
     def test_frozen(self) -> None:
         view = DocumentView(
@@ -63,6 +86,8 @@ class TestDocumentView:
             name="n",
             mime_type="application/pdf",
             chunk_count=1,
+            status="indexed",
+            failure=None,
             created_at=datetime.now(tz=UTC),
             updated_at=datetime.now(tz=UTC),
         )

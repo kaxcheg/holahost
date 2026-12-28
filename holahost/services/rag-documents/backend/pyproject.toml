@@ -45,6 +45,10 @@ python-docx = "^1.1"
 boto3 = "^1.35"
 pydantic-settings = "^2.7"
 uvicorn = {extras = ["standard"], version = "^0.34"}
+# The task queue, for both stacks: the application publishes an upload's indexing, the
+# worker — the same image, another command — runs it. 5.7 for the quorum-queue support
+# the queue is declared with (`infrastructure/queue/`).
+celery = ">=5.7,<6"
 # `python-json-logger` is no longer declared here: nothing in this service imports it any
 # more — the JSON formatter moved into holahost-observability, which owns that dependency.
 holahost-auth = {path = "../../../libs/holahost-auth", develop = true}
@@ -79,7 +83,7 @@ pytest = "^8.3"
 ruff = "^0.8"
 mypy = "^1.13"
 import-linter = "^2.1"
-testcontainers = {extras = ["postgres"], version = "^4.9"}
+testcontainers = {extras = ["postgres", "rabbitmq"], version = "^4.9"}
 boto3-stubs = {extras = ["secretsmanager"], version = "^1.35"}
 httpx = "^0.28"
 django-stubs = "^5.2"
@@ -146,8 +150,14 @@ explicit_package_bases = true
 # otherwise treats a missing-stub import as an error. fastembed does NOT belong here —
 # it ships a real py.typed marker and full annotations, and needs no override.
 [[tool.mypy.overrides]]
-module = ["docx.*", "pymupdf.*", "langchain_text_splitters.*"]
+module = ["docx.*", "pymupdf.*", "langchain_text_splitters.*", "celery.*", "amqp.*"]
 ignore_missing_imports = true
+
+# kombu ships a py.typed marker, but `Queue`'s constructor is unannotated — the same
+# call-site override as the parsers below get, for the one module that builds a queue.
+[[tool.mypy.overrides]]
+module = ["infrastructure.queue.*"]
+disallow_untyped_calls = false
 
 # python-docx and pymupdf ship partial/incomplete stubs (not just "no stubs at all" —
 # ignore_missing_imports above covers that case): some of their own calls are
@@ -193,8 +203,11 @@ source_modules = [
     "application",
     "config",
     "interface.http",
+    "interface.singletons",
+    "interface.worker",
     "infrastructure.embedding",
     "infrastructure.ingestion",
+    "infrastructure.queue",
 ]
 forbidden_modules = [
     "fastapi",
@@ -246,6 +259,25 @@ forbidden_modules = [
     "infrastructure.db.sqlalchemy",
     "infrastructure.vector.sqlalchemy_vector_search",
 ]
+
+# The service runs as two processes from one image, `api` and `worker` (the compose file's
+# names). Each serves through its own interface and neither reaches into the other's: the
+# worker serves no request, and the application runs no task. What both take from the
+# process — the settings, the model, the parser and the chunker — is `interface.singletons`.
+# The entry points under `scripts/` are no package import-linter can see; the worker's are
+# held to the same rule by `tests/integration/scripts/test_worker_command.py`.
+
+[[tool.importlinter.contracts]]
+name = "The worker imports nothing of the application's HTTP side"
+type = "forbidden"
+source_modules = ["interface.worker"]
+forbidden_modules = ["interface.http", "interface.fastapi", "interface.django"]
+
+[[tool.importlinter.contracts]]
+name = "The application's HTTP side imports nothing of the worker"
+type = "forbidden"
+source_modules = ["interface.http", "interface.fastapi", "interface.django"]
+forbidden_modules = ["interface.worker"]
 
 [build-system]
 requires = ["poetry-core>=2.0"]

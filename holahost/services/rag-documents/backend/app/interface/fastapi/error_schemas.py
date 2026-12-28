@@ -27,6 +27,7 @@ from typing import Annotated, Any, Literal
 
 from holahost_fastapi.error_schemas import (
     INTERNAL_RESPONSES,
+    InternalErrorBody,
     InvalidPayloadErrorBody,
     MalformedRequestErrorBody,
     NoDetails,
@@ -36,6 +37,8 @@ from holahost_fastapi.error_schemas import (
     envelope,
 )
 from pydantic import Field
+
+from domain.value_objects.document_status import DocumentStatus
 
 
 class UnsupportedMediaTypeDetails(Strict):
@@ -52,6 +55,22 @@ class SizeDetails(Strict):
 
 class EmptyDocumentDetails(Strict):
     min_chars: int = Field(description="Characters that had to be extracted, and were not.")
+
+
+class DocumentNotReadyDetails(Strict):
+    # A deliberate subset of the domain's statuses: a document with no chunks is never
+    # `indexed` — the database refuses one (`documents_indexed_has_chunks`).
+    status: Literal[DocumentStatus.PENDING, DocumentStatus.FAILED] = Field(
+        description="`pending`: read the document again and come back. `failed`: replace it."
+    )
+
+
+class IndexingTimedOutDetails(Strict):
+    limit_seconds: int = Field(description="How long one indexing run may take.")
+
+
+class IndexingAttemptsExhaustedDetails(Strict):
+    attempts: int = Field(description="How many times the indexing started.")
 
 
 # Each model names the error it publishes in a comment, not a docstring: a docstring
@@ -94,20 +113,60 @@ class TooManyChunksErrorBody(Strict):
     details: SizeDetails
 
 
+# `application.exceptions.IndexingTimedOutError`.
+class IndexingTimedOutErrorBody(Strict):
+    code: Literal["IndexingTimedOutError"]
+    details: IndexingTimedOutDetails
+
+
+# `application.exceptions.IndexingAttemptsExhaustedError`.
+class IndexingAttemptsExhaustedErrorBody(Strict):
+    code: Literal["IndexingAttemptsExhaustedError"]
+    details: IndexingAttemptsExhaustedDetails
+
+
+# `application.exceptions.DocumentNotReadyError`.
+class DocumentNotReadyErrorBody(Strict):
+    code: Literal["DocumentNotReadyError"]
+    details: DocumentNotReadyDetails
+
+
+# `application.exceptions.IndexingUnavailableError`.
+class IndexingUnavailableErrorBody(Strict):
+    code: Literal["IndexingUnavailableError"]
+    details: NoDetails
+
+
+UPLOAD_FAILURE_MODELS: tuple[type[Strict], ...] = (
+    DocumentParseErrorBody,
+    EmptyDocumentErrorBody,
+    ParsedTextTooLargeErrorBody,
+    TooManyChunksErrorBody,
+    IndexingTimedOutErrorBody,
+    IndexingAttemptsExhaustedErrorBody,
+    InternalErrorBody,
+)
+"""The second half of the contract: what an accepted upload can end `failed` with, as the
+variants of the document's `failure` (`schemas.DocumentResponse`). The same models an error
+envelope would carry — an identity means one thing wherever it arrives — and closed the
+same way: `application.exceptions.UPLOAD_FAILURES`, and `InternalError` for the rest."""
+
+UploadFailure = Annotated[
+    DocumentParseErrorBody
+    | EmptyDocumentErrorBody
+    | ParsedTextTooLargeErrorBody
+    | TooManyChunksErrorBody
+    | IndexingTimedOutErrorBody
+    | IndexingAttemptsExhaustedErrorBody
+    | InternalErrorBody,
+    discriminated,
+]
+
+# `MalformedRequestErrorBody` is in every group's 422: `RequestIdMiddleware` answers with it
+# on every guarded route, before this service's own validation has anything to say.
 IngestErrorResponse = envelope(
     "IngestErrorResponse",
-    Annotated[
-        # `MalformedRequestErrorBody` is in every group's 422: `RequestIdMiddleware`
-        # answers with it on every guarded route, before this service's own validation
-        # has anything to say.
-        InvalidPayloadErrorBody
-        | MalformedRequestErrorBody
-        | DocumentParseErrorBody
-        | ParsedTextTooLargeErrorBody
-        | EmptyDocumentErrorBody
-        | TooManyChunksErrorBody,
-        discriminated,
-    ],
+    Annotated[InvalidPayloadErrorBody | MalformedRequestErrorBody, discriminated],
 )
 SearchErrorResponse = envelope(
     "SearchErrorResponse",
@@ -119,6 +178,10 @@ UnsupportedMediaTypeErrorResponse = envelope(
     "UnsupportedMediaTypeErrorResponse", UnsupportedMediaTypeErrorBody
 )
 NotFoundErrorResponse = envelope("NotFoundErrorResponse", NotFoundErrorBody)
+DocumentNotReadyErrorResponse = envelope("DocumentNotReadyErrorResponse", DocumentNotReadyErrorBody)
+IndexingUnavailableErrorResponse = envelope(
+    "IndexingUnavailableErrorResponse", IndexingUnavailableErrorBody
+)
 
 INGEST_RESPONSES: dict[int | str, dict[str, Any]] = {
     413: {"model": UploadTooLargeErrorResponse, "description": "File over MAX_UPLOAD_SIZE."},
@@ -127,9 +190,14 @@ INGEST_RESPONSES: dict[int | str, dict[str, Any]] = {
         "description": "MIME type outside the whitelist.",
     },
     422: {"model": IngestErrorResponse, "description": "The upload could not be accepted."},
+    503: {
+        "model": IndexingUnavailableErrorResponse,
+        "description": "The task queue is unreachable; nothing was stored. Safe to repeat.",
+    },
     **INTERNAL_RESPONSES,
 }
-"""`POST /documents`. `PUT /{id}` adds 404 — see `REPLACE_RESPONSES`."""
+"""`POST /documents`. `PUT /{id}` adds 404 — see `REPLACE_RESPONSES`. What the worker
+refuses afterwards is not here: it arrives in the document's `failure`."""
 
 REPLACE_RESPONSES: dict[int | str, dict[str, Any]] = {
     404: {"model": NotFoundErrorResponse, "description": "No such document for this owner."},
@@ -138,6 +206,10 @@ REPLACE_RESPONSES: dict[int | str, dict[str, Any]] = {
 
 SEARCH_RESPONSES: dict[int | str, dict[str, Any]] = {
     404: {"model": NotFoundErrorResponse, "description": "No such document for this owner."},
+    409: {
+        "model": DocumentNotReadyErrorResponse,
+        "description": "Nothing of this document has been indexed yet.",
+    },
     422: {"model": SearchErrorResponse, "description": "The query could not be accepted."},
     **INTERNAL_RESPONSES,
 }

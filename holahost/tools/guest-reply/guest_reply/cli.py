@@ -71,10 +71,11 @@ DocumentIdArgument = Annotated[uuid.UUID, typer.Argument(help="The document's id
 
 @app.command()
 def ingest(file: FileArgument, name: NameOption = None, json_output: JsonOption = False) -> None:
-    """Upload a guidebook and print its document_id. The name defaults to the file's."""
+    """Upload a guidebook, wait until it is indexed, and print its document_id. The name defaults
+    to the file's. An upload that could not be indexed is deleted."""
     with _command(json_output) as run:
-        created = flows.ingest(run.services(), file, name)
-        run.emit(created.document_id, _created(created))
+        indexed = flows.ingest(run.services(), file, name)
+        run.emit(indexed.document_id, _indexed(indexed))
 
 
 @app.command()
@@ -84,11 +85,11 @@ def replace(
     name: NameOption = None,
     json_output: JsonOption = False,
 ) -> None:
-    """Replace a document's content in one call; the document_id stays, and so does the name
-    unless --name is given."""
+    """Replace a document's content in one call and wait until it is indexed; the document_id
+    stays, and so does the name unless --name is given. A failure keeps the previous content."""
     with _command(json_output) as run:
-        created = flows.replace(run.services(), str(document_id), file, name)
-        run.emit(created.document_id, _created(created))
+        indexed = flows.replace(run.services(), str(document_id), file, name)
+        run.emit(indexed.document_id, _indexed(indexed))
 
 
 @app.command()
@@ -202,7 +203,7 @@ class _Run:
         if cleanup_failure is not None:
             # A document left behind is the one-shot's broken promise: the command fails with it.
             _warn(cleanup_failure)
-            raise typer.Exit(EXIT_CODES[type(cleanup_failure.error)])
+            raise typer.Exit(_exit_code(cleanup_failure.error))
         if answer is None:
             raise typer.Exit(EXIT_NO_CONTEXT)
 
@@ -216,7 +217,7 @@ class _Run:
             typer.echo(_describe(error), err=True)
         if error.cleanup_failure is not None:
             _warn(error.cleanup_failure)
-        raise typer.Exit(EXIT_CODES[type(error)])
+        raise typer.Exit(_exit_code(error))
 
 
 @contextmanager
@@ -252,8 +253,14 @@ def _document_id(value: str) -> str:
         raise typer.BadParameter(f"{value!r} is not a document id (a UUID)") from None
 
 
-def _created(created: documents.CreatedDocument) -> dict[str, object]:
-    return {"document_id": created.document_id, "chunk_count": created.chunk_count}
+def _indexed(indexed: documents.Document) -> dict[str, object]:
+    return {"document_id": indexed.document_id, "chunk_count": indexed.chunk_count}
+
+
+def _exit_code(error: GuestReplyError) -> int:
+    """The code of the error's kind: a subtype, which only names a case of its parent's, exits
+    with the parent's code."""
+    return next(EXIT_CODES[kind] for kind in type(error).__mro__ if kind in EXIT_CODES)
 
 
 def _error_object(error: GuestReplyError) -> dict[str, object]:
@@ -276,7 +283,7 @@ def _plain(value: object) -> str:
 
 def _warn(failure: CleanupFailure) -> None:
     typer.echo(
-        f"warning: the temporary document {failure.document_id} was not deleted — "
+        f"warning: the document {failure.document_id} was not deleted — "
         f"remove it with: guest-reply rm {failure.document_id}",
         err=True,
     )

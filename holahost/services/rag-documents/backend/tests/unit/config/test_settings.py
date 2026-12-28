@@ -24,6 +24,9 @@ def _env(monkeypatch: pytest.MonkeyPatch, **overrides: str) -> None:
         "RATE_LIMIT_USER_READ": "600",
         "RATE_LIMIT_SERVICE_INGEST": "60",
         "RATE_LIMIT_SERVICE_READ": "600",
+        "RATE_LIMIT_USER_STATUS": "3600",
+        "RATE_LIMIT_SERVICE_STATUS": "3600",
+        "BROKER_URL": "amqp://rag_documents:rag_documents@rabbitmq:5672//",
         "JWT_CLOCK_SKEW_SECONDS": "30",
         "JWKS_URL": "https://auth.dev.holahost.internal/.well-known/jwks.json",
         "EXPECTED_ALGORITHM": "RS256",
@@ -53,6 +56,17 @@ class TestSettings:
         _env(monkeypatch, CHUNK_WINDOW_TOKENS="10", CHUNK_OVERLAP_TOKENS="10")
         with pytest.raises(ValidationError):
             Settings()
+
+    def test_reads_the_broker_and_the_status_ceilings(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _env(monkeypatch)
+        settings = Settings()
+        assert settings.broker_url == "amqp://rag_documents:rag_documents@rabbitmq:5672//"
+        assert (settings.rate_limit_user_status, settings.rate_limit_service_status) == (
+            3600,
+            3600,
+        )
 
     def test_database_url_is_a_secret(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _env(monkeypatch)
