@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 from celery import Celery
+from kombu.connection import Connection
 from testcontainers.community.rabbitmq import RabbitMqContainer
 from tests.integration.conftest import broker_url
 
@@ -67,28 +68,37 @@ def app(broker: RabbitMqContainer) -> Iterator[Celery]:
         purge(broker)
 
 
-def _enqueue(app: Celery) -> None:
-    CeleryIndexingQueue(app, request_id="req-1").enqueue(DocumentId.new(), 1, _OWNER)
+def _enqueue(app: Celery) -> str:
+    """The task's document, by which `_held` tells this test's tasks from any other's."""
+    document_id = DocumentId.new()
+    CeleryIndexingQueue(app, request_id="req-1").enqueue(document_id, 1, _OWNER)
+    return str(document_id)
 
 
-def _messages(broker: RabbitMqContainer, *, at_least: int = 1) -> int:
-    # The broker's count of a quorum queue trails a confirmed publish — by seconds at times,
-    # past five under the whole suite's load. Returned as soon as it is reached.
-    deadline = time.monotonic() + 30
-    count = 0
-    while time.monotonic() < deadline:
-        count = int(queues(broker)[QUEUE_NAME]["messages"])
-        if count >= at_least:
-            return count
-        time.sleep(0.2)
-    return count
+def _held(broker: RabbitMqContainer, *documents: str) -> dict[str, int]:
+    """How many tasks the queue holds for each of these documents — every message taken
+    out, only the test's own counted.
+
+    Not the queue's count. The broker is the session's, and a publish an earlier test made
+    to a paused broker sat in the broker's socket and is taken in once it answers again:
+    refused to its caller, it lands all the same, and can land after that test's purge.
+    And the broker's count of a quorum queue trails a confirmed publish, by seconds at
+    times, where the message itself is there to be taken at once."""
+    held = dict.fromkeys(documents, 0)
+    with Connection(broker_url(broker)) as connection:  # type: ignore[no-untyped-call]
+        channel = connection.default_channel
+        while (message := channel.basic_get(QUEUE_NAME, no_ack=True)) is not None:
+            _args, kwargs, _embed = json.loads(message.body)
+            if kwargs["document_id"] in held:
+                held[kwargs["document_id"]] += 1
+    return held
 
 
 class TestAConfirmedTask:
     def test_is_held_in_a_durable_quorum_queue_with_no_delivery_limit(
         self, app: Celery, broker: RabbitMqContainer
     ) -> None:
-        _enqueue(app)
+        document = _enqueue(app)
 
         queue = queues(broker)[QUEUE_NAME]
         assert queue["durable"] is True
@@ -96,7 +106,7 @@ class TestAConfirmedTask:
         # Off: RabbitMQ 4 would otherwise drop a task after 20 redeliveries, unrecorded.
         assert "x-delivery-limit" in json.dumps(queue["arguments"])
         assert "-1" in json.dumps(queue["arguments"])
-        assert _messages(broker) == 1
+        assert _held(broker, document) == {document: 1}
 
     def test_is_routed_through_a_topic_exchange_of_the_queue_s_name(
         self, app: Celery, broker: RabbitMqContainer
@@ -138,7 +148,7 @@ class TestABrokerThatDoesNotAnswer:
         self, app: Celery, broker: RabbitMqContainer
     ) -> None:
         # A blip must cost the uploads during it, not every upload after it.
-        _enqueue(app)
+        before = _enqueue(app)
         container = broker.get_wrapped_container()
         container.pause()
         try:
@@ -147,9 +157,9 @@ class TestABrokerThatDoesNotAnswer:
         finally:
             container.unpause()
 
-        _enqueue(app)
+        after = _enqueue(app)
 
-        assert _messages(broker, at_least=2) >= 2
+        assert _held(broker, before, after) == {before: 1, after: 1}
 
 
 class TestABrokerThatClosedTheConnection:
@@ -161,13 +171,14 @@ class TestABrokerThatClosedTheConnection:
     def test_the_next_publish_goes_through(self, app: Celery, broker: RabbitMqContainer) -> None:
         # The broker is answering; an upload is not to be refused for a connection that was
         # closed before it came.
-        _enqueue(app)
+        before = _enqueue(app)
         rabbitmqctl(broker, "close_all_connections", "the broker restarted")
         _await_connections_closed(broker)
 
-        _enqueue(app)
+        after = _enqueue(app)
 
-        assert _messages(broker, at_least=2) == 2
+        # Once each: the attempt on the closed connection did not land as well.
+        assert _held(broker, before, after) == {before: 1, after: 1}
 
 
 def _await_connections_closed(broker: RabbitMqContainer) -> None:
@@ -211,6 +222,6 @@ class TestAQueueThatIsNotThere:
         with pytest.raises(IndexingUnavailableError):
             _enqueue(app)
 
-        _enqueue(app)
+        document = _enqueue(app)
 
-        assert _messages(broker) == 1
+        assert _held(broker, document) == {document: 1}

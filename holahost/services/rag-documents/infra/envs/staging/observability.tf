@@ -410,8 +410,10 @@ resource "aws_cloudwatch_metric_alarm" "uploads_unfinished" {
 # minus the settled (`UploadAcceptedCount - UploadSettledCount`, the dashboard's "Lost uploads").
 # Read over a range whose two ends no upload was in flight across; an upload accepted before the
 # end and settled after it reads as lost until the range takes its settling in. Three rare cases
-# settle what was not accepted, and so can hide a loss: a task whose request's commit failed
-# after the publish (its run finds no document); a task published twice — its first attempt
+# settle what was not accepted, and so can hide a loss: a task whose request failed after its
+# message reached the broker — the commit failed after the publish, or the confirmation did not
+# come back in time and the request answered 503 while the broker took the message in after all;
+# a task published twice — its first attempt
 # reached the broker and the confirmation did not come back in time, so the publisher's one more
 # attempt sent it again (the second run is `skipped`); and a run redelivered after its line was
 # written and before its acknowledgement.
