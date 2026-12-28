@@ -150,8 +150,12 @@ services:
     # The project's own network only, never `backbone`, and no port published: nothing outside
     # this project publishes to the queue or reads from it.
     networks: [default]
+    # The AMQP port accepting a connection, not `rabbitmq-diagnostics ping`: the broker opens
+    # it as the last step of its boot, so it says as much for the worker's start, and it costs
+    # nothing — the CLI starts an Erlang VM of its own each time, two cores for a second or
+    # two, every interval, on the instance the worker embeds on.
     healthcheck:
-      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      test: ["CMD", "bash", "-c", "</dev/tcp/127.0.0.1/5672"]
       interval: 10s
       timeout: 10s
       retries: 12

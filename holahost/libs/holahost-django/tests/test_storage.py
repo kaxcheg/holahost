@@ -167,6 +167,16 @@ class TestTheTwoIdentities:
         # The one string both stacks start a session with.
         assert options == session_options(statement_timeout_ms=1234, lock_timeout_ms=567)
 
+    def test_the_application_s_values_travel_apart_from_its_statements(self) -> None:
+        # Bound by the server, as the SQLAlchemy stack's are: an uploaded file or a chunk's
+        # text never becomes part of a statement's text — the one Postgres logs whole when
+        # the statement fails.
+        assert app_database(self._APP)["OPTIONS"]["server_side_binding"] is True
+
+    def test_a_migration_run_binds_its_values_into_its_statements(self) -> None:
+        # DDL takes no bound parameters, and Django's schema editor passes some.
+        assert "server_side_binding" not in superuser_database(self._SUPERUSER)["OPTIONS"]
+
     def test_a_migration_run_connects_as_the_superuser(self) -> None:
         database = superuser_database(self._SUPERUSER)
 

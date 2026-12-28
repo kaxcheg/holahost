@@ -91,7 +91,10 @@ def build_worker_app(
         # a time-out.
         task_acks_late=True,
         task_reject_on_worker_lost=True,
-        task_acks_on_failure_or_timeout=False,
+        # Not `task_acks_on_failure_or_timeout`: deprecated by Celery 6 and removed by 7,
+        # after which these two would be left to their defaults, which acknowledge.
+        task_acks_on_failure=False,
+        task_acks_on_timeout=False,
         task_time_limit=INDEXING_HARD_TIME_LIMIT_SECONDS,
         # One process, one task at a time: a second message is not taken while one runs.
         worker_concurrency=1,

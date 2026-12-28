@@ -71,6 +71,23 @@ class TestTheWorkerApp:
         assert app.conf.task_default_queue == QUEUE_NAME
         assert [queue.name for queue in app.conf.task_queues] == [QUEUE_NAME]
 
+    def test_a_failed_or_cut_run_is_not_acknowledged_by_settings_that_outlive_celery_6(
+        self,
+    ) -> None:
+        # Acknowledged after the run, and not when it failed past the task function's guard
+        # (rejected into the dead-letter queue) or was cut by the hard limit (delivered
+        # again). Said through the two settings that replace
+        # `task_acks_on_failure_or_timeout`, deprecated by Celery 6 and removed by 7: a
+        # release without it would leave both to their defaults, which acknowledge — a
+        # failed task dropped instead of dead-lettered.
+        app = _build()
+        task = app.tasks[TASK_NAME]
+
+        assert (task.acks_late, task.reject_on_worker_lost) == (True, True)
+        assert (task.acks_on_failure, task.acks_on_timeout) == (False, False)
+        assert (app.conf.task_acks_on_failure, app.conf.task_acks_on_timeout) == (False, False)
+        assert "task_acks_on_failure_or_timeout" not in app.conf.changes
+
     def test_the_task_reads_the_request_id_its_message_carries(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

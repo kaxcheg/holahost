@@ -21,8 +21,10 @@ MAX_INDEXING_ATTEMPTS = 3
 INDEXING_TIME_LIMIT_SECONDS = 600
 # The embedder is called a batch at a time, so the time limit is checked every few seconds
 # of embedding rather than once after all of it, and the worker's peak memory does not
-# grow with the document.
-EMBEDDING_BATCH_SIZE = 256
+# grow with the document. It grows with the batch: measured on the worker, 0.96 GiB at 32,
+# 1.22 at 64, 1.78 at 128 and 2.85 at 256, at a throughput within a tenth across them —
+# so the smallest batch that keeps it.
+EMBEDDING_BATCH_SIZE = 64
 
 # MAX_QUERY_LENGTH / SEARCH_TOP_K / SIMILARITY_THRESHOLD are deliberately absent: all
 # three are environment configuration, injected into `SearchDocumentUseCase` from

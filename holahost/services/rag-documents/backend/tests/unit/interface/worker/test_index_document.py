@@ -328,10 +328,38 @@ class TestWhatNobodyForesaw:
         assert stored.status is DocumentStatus.FAILED
         assert stored.failure is not None and stored.failure.code == "InternalError"
         line = _line(capsys)
-        assert (line["outcome"], line["level"]) == ("InternalError", "ERROR")
+        assert (line["outcome"], line["level"], line["attempt"]) == ("InternalError", "ERROR", 1)
         # The reason goes to the log alone: the failure the owner reads carries none.
         assert "EmbeddingFailedError" in line["error_reason"]
         assert stored.failure.details == {}
+
+    def test_in_a_run_a_newer_upload_superseded_ends_no_upload_and_is_still_an_error(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        # The newer upload is not failed for the older one's run — its own task indexes it —
+        # so the line says what became of this upload: nothing. The defect is still the
+        # service's, at `ERROR` with its reason; it is not counted as an upload that failed.
+        document = _pending()
+        storage = _storage(document)
+        repo = storage.documents_repo
+
+        class _ReplacedThenBroken(FakeEmbeddingModel):
+            def embed_texts(self, texts: list[str]) -> list[Embedding]:
+                with FakeUnitOfWork():
+                    FakeOwnerScope().bind(_OWNER)
+                    newer = repo.get(document.id, lock=True)
+                    assert newer is not None
+                    newer.submit()
+                    repo.update(newer)
+                raise EmbeddingFailedError("onnxruntime: bad alloc")
+
+        _run(document, storage, embedder=_ReplacedThenBroken(make_embedding()))
+
+        stored = _stored(storage, document)
+        assert (stored.version, stored.status, stored.failure) == (2, DocumentStatus.PENDING, None)
+        line = _line(capsys)
+        assert (line["outcome"], line["level"]) == ("skipped", "ERROR")
+        assert "EmbeddingFailedError" in line["error_reason"]
 
     def test_a_failure_that_cannot_be_recorded_still_does_not_escape(
         self, capsys: pytest.CaptureFixture[str]

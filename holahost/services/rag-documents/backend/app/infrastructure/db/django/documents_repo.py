@@ -15,6 +15,9 @@ from domain.value_objects.indexing_failure import IndexingFailure
 from domain.value_objects.mime_type import MimeType
 from domain.value_objects.owner_subject import OwnerSubject
 from infrastructure.db.django.models import ChunkRow, DocumentRow
+from infrastructure.db.document_lock import lock_document_statement
+
+_LOCK_DOCUMENT = lock_document_statement("%s")
 
 # Rows per INSERT statement. One statement for a whole document does not fit the session's
 # statement timeout once a document holds thousands of chunks, and a statement per row is
@@ -78,8 +81,9 @@ def _chunk_row(chunk: Chunk) -> ChunkRow:
 
 
 def _hold(document_id: DocumentId) -> None:
-    """Take the document's lock, by its identifier, until the transaction ends — the one
-    lock a document has.
+    """Take the document's lock, by its owner and identifier, until the transaction ends —
+    the one lock a document has (`infrastructure.db.document_lock` says how it is keyed and
+    why the owner is in it).
 
     An advisory lock keyed by the identifier rather than a lock on the row, because the
     port asks for more than a row lock can give: a locking read has to wait for a
@@ -91,14 +95,13 @@ def _hold(document_id: DocumentId) -> None:
     every write of a document is made under this one, and the read after it, at READ
     COMMITTED (`holahost_db.TRANSACTION_ISOLATION`), takes a snapshot of its own.
 
-    The key is derived exactly as `SqlAlchemyDocumentsRepo` derives it — the same function
-    over the same text of the identifier — because the two stacks have to wait on each
-    other: an upload one stack accepted is indexed by whichever stack's worker takes the
-    task. Two identifiers hashing to one key only wait on each other; nothing is read by
-    the key.
+    The statement is `SqlAlchemyDocumentsRepo`'s own (`infrastructure.db.document_lock`),
+    because the two stacks have to wait on each other: an upload one stack accepted is
+    indexed by whichever stack's worker takes the task. Two keys hashing alike only wait
+    on each other; nothing is read by the key.
     """
     with connection.cursor() as cursor:
-        cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", [str(document_id)])
+        cursor.execute(_LOCK_DOCUMENT, [str(document_id)])
 
 
 def _insert_chunks(chunks: list[Chunk]) -> None:

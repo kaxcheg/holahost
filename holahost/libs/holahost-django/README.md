@@ -62,7 +62,7 @@ The persistence half — peer of `holahost-sqlalchemy`:
 | Piece | What it does | Peer |
 |---|---|---|
 | `storage_settings`, `setup_django` | Django's settings for a process that only needs the ORM — a migration run, a management command — and the one call that applies settings. Configured in code: there is no settings module and no `DJANGO_SETTINGS_MODULE`. | — |
-| `app_database`, `superuser_database` | A `DATABASES` entry for each of the two identities (`holahost_db.AppRoleSettings`, `SuperuserSettings`): the application's with a connection pool and timeouts at the platform's numbers, the superuser's without either. | `build_engine` |
+| `app_database`, `superuser_database` | A `DATABASES` entry for each of the two identities (`holahost_db.AppRoleSettings`, `SuperuserSettings`): the application's with a connection pool and timeouts at the platform's numbers, and its values bound by the server as the SQLAlchemy stack's are — never spliced into a statement's text, which Postgres logs whole when the statement fails; the superuser's with none of these, as DDL takes no bound values. | `build_engine` |
 | `DjangoUnitOfWork` | `holahost_db.UnitOfWork` on Django's connection: one transaction per `with` block, committed or rolled back, the connection returned to the pool on exit. | `SqlAlchemyUnitOfWork` |
 | `translate_db_errors` | Django's database errors -> the three storage types, through `holahost_db.classify_driver_error`. | `translate_db_errors` |
 | `bind_rls_owner`, `assert_rls_is_enforced` | Row-level security on Django's connection: scope a transaction, and refuse to serve as a role that bypasses it. | the same names |
