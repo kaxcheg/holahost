@@ -25,6 +25,9 @@ class DocumentsRepo(Protocol):
     give this; while the document is being created there is no row to wait on. Every
     write of a document happens under this lock — ``add`` takes it, ``update`` and
     ``delete`` come after ``get(..., lock=True)`` — so nothing else is locked besides.
+    The lock is the document's as its owner's transactions take it: a transaction scoped
+    to another owner, who may know the identifier but sees no document, takes no part in
+    it — it neither waits for the owner's writes nor holds them up.
     Which mechanism holds an identifier is the implementation's business.
     """
 

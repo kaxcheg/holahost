@@ -20,11 +20,13 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import pytest
+from holahost_db import DEFAULT_OWNER_SETTING
 from sqlalchemy import create_engine, text
 from testcontainers.community.rabbitmq import RabbitMqContainer
 from tests.integration.conftest import broker_url
 from tests.integration.scripts.conftest import (
     BACKEND_ROOT,
+    UPLOAD_OWNER,
     accept_upload,
     document_row,
     process_env,
@@ -35,6 +37,7 @@ from tests.integration.scripts.conftest import (
     worker_process,
 )
 
+from infrastructure.db.document_lock import lock_document_statement
 from infrastructure.queue.celery_app import (
     DEAD_LETTER_QUEUE_NAME,
     QUEUE_NAME,
@@ -249,9 +252,13 @@ def test_a_task_the_database_was_away_for_is_retried_through_the_broker(
     try:
         with engine.connect() as holder:
             held = holder.begin()
+            # The lock as the owner's own transactions take it: bound to that owner, then
+            # the adapters' statement.
             holder.execute(
-                text("SELECT pg_advisory_xact_lock(hashtextextended(:id, 0))"), {"id": document_id}
+                text("SELECT set_config(:setting, :owner, true)"),
+                {"setting": DEFAULT_OWNER_SETTING, "owner": UPLOAD_OWNER},
             )
+            holder.execute(text(lock_document_statement(":id")), {"id": document_id})
             with worker_process(process_env("fastapi", pg_dsn, jwks_url, broker), log):
                 wait_for(
                     lambda: _completion_lines(log),

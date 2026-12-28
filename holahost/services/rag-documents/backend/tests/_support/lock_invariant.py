@@ -10,7 +10,8 @@ Installed on the suite's database only, never by a migration: the check reads th
 table on every row written, and the deploy does not pay for what a test can prove.
 
 A trigger on each of the three tables, after each row written: the session must hold the
-advisory lock the adapters take (`pg_advisory_xact_lock(hashtextextended(<id>, 0))`), which
+advisory lock the adapters take (`infrastructure.db.document_lock`: the bound owner and the
+identifier, hashed by `hashtextextended`), which
 `pg_locks` shows with the key's high half in `classid`, its low half in `objid`, and
 `objsubid = 1`. A refusal is a `check_violation`, so the adapters report it as the defect it
 is (`IntegrityError`), not as a database to wait out. A superuser's session is let through:
@@ -19,6 +20,7 @@ it is a test arranging rows, not the application writing them.
 
 from __future__ import annotations
 
+from holahost_db import DEFAULT_OWNER_SETTING
 from sqlalchemy import create_engine
 
 # The table, and the column that names the document a row belongs to.
@@ -39,7 +41,9 @@ BEGIN
     ELSE
         held_for := NEW.{column};
     END IF;
-    key := hashtextextended(held_for::text, 0);
+    key := hashtextextended(
+        coalesce(current_setting('{setting}', true), '') || ' ' || held_for::text, 0
+    );
     IF NOT EXISTS (
         SELECT 1 FROM pg_locks
         WHERE locktype = 'advisory'
@@ -76,7 +80,7 @@ def install(superuser_dsn: str) -> None:
     try:
         cursor = connection.cursor()
         for column in sorted(set(_TABLES.values())):
-            cursor.execute(_FUNCTION.format(column=column))
+            cursor.execute(_FUNCTION.format(column=column, setting=DEFAULT_OWNER_SETTING))
         for table, column in _TABLES.items():
             cursor.execute(_TRIGGER.format(table=table, column=column))
         connection.commit()

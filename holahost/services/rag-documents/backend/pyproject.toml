@@ -205,6 +205,7 @@ source_modules = [
     "interface.http",
     "interface.singletons",
     "interface.worker",
+    "infrastructure.db.document_lock",
     "infrastructure.embedding",
     "infrastructure.ingestion",
     "infrastructure.queue",

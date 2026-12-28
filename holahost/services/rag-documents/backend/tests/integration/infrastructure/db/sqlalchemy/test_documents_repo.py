@@ -441,6 +441,33 @@ class TestTheLockIsOnTheDocumentSIdentifier:
             holder.dispose()
             reader.dispose()
 
+    def test_another_owner_s_locking_read_of_the_identifier_does_not_wait(
+        self, pg_dsn: str, repo: SqlAlchemyDocumentsRepo, as_owner: AsOwner
+    ) -> None:
+        """The lock is the document's as its owner's transactions take it. Another owner
+        who knows the identifier gets no document from row-level security — and no wait
+        from the lock either: their read or delete neither waits on the owner's writes nor,
+        holding the lock in turn, holds those up."""
+        document = make_document_with_chunks(owner="user-1")
+        with as_owner("user-1"):
+            repo.add(document)
+
+        holder = build_test_uow(pg_dsn, pool_size=1)
+        stranger = build_test_uow(pg_dsn, pool_size=1)
+        holder.__enter__()
+        try:
+            SqlAlchemyOwnerScope(holder).bind(OwnerSubject("user-1"))
+            SqlAlchemyDocumentsRepo(holder).get(document.id, lock=True)
+            with stranger:
+                SqlAlchemyOwnerScope(stranger).bind(OwnerSubject("user-2"))
+                seen = SqlAlchemyDocumentsRepo(stranger).get(document.id, lock=True)
+        finally:
+            holder.__exit__(None, None, None)
+            holder.dispose()
+            stranger.dispose()
+
+        assert seen is None
+
     def test_a_locking_read_waits_for_the_holder_and_then_sees_what_it_committed(
         self, pg_dsn: str, repo: SqlAlchemyDocumentsRepo, as_owner: AsOwner
     ) -> None:

@@ -544,7 +544,7 @@ repositories are Protocols in `application/ports/`, not in `domain/`. There are 
 | Background work | Celery ≥ 5.7 over RabbitMQ 4: one durable quorum queue behind a topic exchange, with the broker's own delivery limit switched off and a dead-letter queue for a task the worker cannot run; publisher confirms; acknowledgement after the task; the worker runs the prefork pool with one child process. Celery retries a task the database was away for, the pause spent in RabbitMQ's delayed delivery — ADR A-18, A-20, A-21 |
 | Chunking | the `langchain` stack is used throughout: here `langchain-text-splitters`, while the chat models of the same stack live in `llm-client` |
 | Database | Postgres 16 with the `pgvector` extension |
-| Database access | SQLAlchemy Core 2.0 over `psycopg[binary,pool]` (psycopg 3), no ORM; or Django ORM 5.2 over the same driver and its pool, with models that are rows rather than entities (ADR A-16) |
+| Database access | SQLAlchemy Core 2.0 over `psycopg[binary,pool]` (psycopg 3), no ORM; or Django ORM 5.2 over the same driver and its pool, with models that are rows rather than entities (ADR A-16). On both stacks the server binds a statement's values: an uploaded file or a chunk's text never becomes part of a statement's text, which Postgres shows of a session to others and writes whole to its log when the statement fails |
 | Migrations | Alembic (DDL from the same `MetaData`); or Django's migrations. Every schema change is written for both and declared as a pair, and the two build the same catalog (§6) |
 | Embeddings | `fastembed` (onnxruntime), the `paraphrase-multilingual-MiniLM-L12-v2` model, 384 dimensions |
 | Chunking | `RecursiveCharacterTextSplitter` (`langchain-text-splitters`), with the same model's tokenizer as the `length_function` |
@@ -592,24 +592,24 @@ Recall is 100 %, the query plan is predictable, and there are no index parameter
 | `MAX_UPLOAD_SIZE` | 8 MiB | nginx's `client_max_body_size` is set to the same value; below the API Gateway's payload ceiling (10 MB), which moving indexing out of the request does not lift — a larger file needs an upload path that goes around the gateway (E-4) |
 | `MAX_DOCUMENT_NAME_LENGTH` | 200 characters | a display name, not an identifier |
 | `MIN_EXTRACTED_TEXT_CHARS` | 200 | cuts off empty and image-only PDFs |
-| `MAX_PARSED_TEXT_LENGTH` | 2,000,000 characters | together with the chunking window this gives ≈5,000 chunks — a document of several hundred pages. The request's time no longer bounds it; indexing time and the search within one document do |
+| `MAX_PARSED_TEXT_LENGTH` | 200,000 characters | together with the chunking window, about 500 chunks — a document of 70–110 pages, several times a host's guidebook. Measured: 330–420 characters a chunk, the fewer for text dense in identifiers, which then meets the chunk limit first. A document of several hundred pages was measured and left out ("Deferred decisions") |
 | `CHUNK_WINDOW_TOKENS` | 120 | must be ≤ 128, MiniLM-L12's maximum input, or the embedder silently truncates the chunk |
 | `CHUNK_OVERLAP_TOKENS` | 16 | preserves the context at a window boundary |
-| `MAX_CHUNKS_PER_DOCUMENT` | 5,000 | the ceiling on indexing time and on the volume an exact search scans per document (A-7) |
+| `MAX_CHUNKS_PER_DOCUMENT` | 500 | the ceiling on indexing time and on the volume an exact search scans per document (A-7) |
 | `EMBEDDING_MODEL` | `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` | multilingual (guidebooks are not only in English), 384 dimensions, runs on CPU; the fully-qualified name is mandatory — `fastembed`'s model registry rejects the short one |
 | `EMBEDDING_DIM` | 384 | the model's dimensionality |
 | `SEARCH_TOP_K` | 5 | as many fragments as fit a caller's prompt without crowding out the instruction |
 | `SIMILARITY_THRESHOLD` | 0.30 (cosine) | a starting value, calibrated on real guidebooks; set by config rather than in code |
 | `MAX_QUERY_LENGTH` | 4000 characters | the length of a guest message from which a query is built |
 | `ACCEPT_P95_BUDGET` | 2 s | reading the body, one transaction that writes the file, and one confirmed publish; far under the integration ceiling (30 s), which an upload no longer approaches |
-| `INGEST_P95_BUDGET` | 5 min | from the upload's acceptance to its document being searchable — the wait in the queue, every run and every retry's pause included: what a caller polling the document actually waits. Half of the time limit below, so that the alarm on it fires before uploads start failing. Derived, not measured: at 5,000 chunks and ~0.04 s per chunk for parsing plus embedding, a document at the limit takes ~200 s to index once it is taken |
-| `INDEXING_TIME_LIMIT` | 10 min | the run checks it itself — after each stage and between embedding batches — and past it ends the upload `failed`; three times the derived time of a document at the limit |
+| `INGEST_P95_BUDGET` | 5 min | from the upload's acceptance to its document being searchable — the wait in the queue, every run and every retry's pause included: what a caller polling the document actually waits. Half of the time limit below, so that the alarm on it fires before uploads start failing. Measured on the dev stack (6 cores): embedding takes 62–68 ms a chunk, so a document at the limit is indexed in ~40 s once it is taken; what the budget leaves is the wait behind other uploads on the one worker |
+| `INDEXING_TIME_LIMIT` | 10 min | the run checks it itself — after each stage and between embedding batches — and past it ends the upload `failed`; some fifteen times the measured time of a document at the limit, which leaves room for an instance slower than the one measured |
 | `INDEXING_HARD_TIME_LIMIT` | 11 min | the backstop for a run stuck inside one call, where its own check cannot happen: the pool kills the process and the task is delivered again. Under RabbitMQ's acknowledgement timeout (30 min), past which the broker would take the task back by itself |
 | `MAX_INDEXING_ATTEMPTS` | 3 | starts of the indexing of one upload, counted in the database; a process killed mid-run — out of memory, the hard limit, a rollout — is a spent start. Past it the upload ends `failed` |
-| Embedding batch | 256 chunks | the embedder is called a batch at a time, so the time limit is checked every ~10 s of embedding rather than once after all of it, and the worker's peak memory does not grow with the document |
+| Embedding batch | 64 chunks | the embedder is called a batch at a time, so the time limit is checked every ~4 s of embedding rather than once after all of it, and the worker's peak memory does not grow with the document. It grows with the batch — measured on the worker: 0.96 GiB at 32 chunks, 1.22 at 64, 1.78 at 128, 2.85 at 256, at a throughput within a tenth across them |
 | Pause while the database is unreachable | 1 s, doubling, at most 60 s, each drawn at random up to its bound | Celery retries the task whole (`autoretry_for`) and spends the pause in RabbitMQ's delayed-delivery queues, not in the worker, which takes the next task meanwhile; the random draw keeps the tasks of one outage from all coming back at once. No count limit: nothing can be recorded while the database is away, and indexing resumes by itself once it is back |
 | `INDEXING_PUBLISH_TIMEOUT` | 2 s | the publish runs inside the request's transaction, which holds the document's lock; a broker that does not confirm in this time is an unreachable one. A publish that finds its pooled connection closed by the broker meanwhile (a restart of the broker alone) is made once more, at once, on a new connection — so a silent broker costs at most three such waits: the publish and two tries to connect |
-| Chunk insert batch | 500 rows per statement | one statement for 5,000 rows does not fit the query timeout below, and a statement per row holds the document's lock for thousands of round trips |
+| Chunk insert batch | 500 rows per statement | a document at the limit is one statement. The batch keeps a higher limit from making one statement past the query timeout below — measured, 5,000 rows took 2.5–4.7 s in ten — while a statement per row would hold the document's lock for a round trip per chunk |
 | `STATUS_POLL_INTERVAL` | 1 s, doubling, at most 10 s, per document | a caller's side of the contract: a typical document is indexed in seconds, a large one in minutes |
 | `SEARCH_P95_BUDGET` | 500 ms | embedding the query plus one database query |
 | `RATE_LIMIT_DEFAULT` (search/delete) | 600 req/hour per `client_id`+`sub` pair | the default from the framework specification |
@@ -1592,12 +1592,15 @@ there on purpose: published before the commit, a task cannot be lost between the
 Every `DocumentsRepo`/`VectorSearch` call — an unlocked read and a search included — is obliged to go
 inside an explicit `with uow:`; no method has a "lightweight" path without a transaction.
 
-**The document's lock.** One lock per document, on its identifier, held to the end of the
-transaction: whatever writes to a document, its chunks or its files takes it first — a new upload,
-each of the worker's writes, deletion, and the creation itself. One lock rather than a row lock
-beside it, because the identifier's lock alone covers the case the row's cannot (a document still
-being created), and a second lock would be a second order to keep. How it is taken — an advisory
-lock keyed by the identifier, on both stacks — is the adapters'; that it is taken is the port's.
+**The document's lock.** One lock per document, on its owner and identifier, held to the end of
+the transaction: whatever writes to a document, its chunks or its files takes it first — a new
+upload, each of the worker's writes, deletion, and the creation itself. One lock rather than a row
+lock beside it, because the identifier's lock alone covers the case the row's cannot (a document
+still being created), and a second lock would be a second order to keep. The owner is in it so
+that another owner who knows an identifier — row-level security shows them no document — takes a
+lock of their own: their read or delete neither waits on the owner's writes nor holds them up. How
+it is taken — an advisory lock keyed by the owner the transaction is bound to and the identifier,
+one statement for both stacks — is the adapters'; that it is taken is the port's.
 
 It works as an ordering of writers because of the isolation every session runs at — READ
 COMMITTED, named on the session by the platform (`holahost_db.TRANSACTION_ISOLATION`) rather than
@@ -1920,7 +1923,7 @@ A task's `outcome` takes the same kind of value and one more:
 | `outcome` of a task's line | Meaning | Level |
 |---|---|---|
 | `success` | the upload was indexed | `INFO` |
-| `skipped` | there was nothing to do: the upload was superseded, already finished, or its document is gone | `INFO` |
+| `skipped` | there was nothing to do: the upload was superseded, already finished, or its document is gone. At `ERROR`, with `error_reason`, when the run met what nobody foresaw and then found its upload superseded or gone: the defect is the service's, but no upload ended `failed` for it, so it is not counted as one | `INFO` |
 | a refusal of the file — `DocumentParseError`, `EmptyDocumentError`, `ParsedTextTooLargeError`, `TooManyChunksError` — or `IndexingTimedOutError` | the upload ended `failed`, for a reason that is the file's | `WARNING` |
 | `IndexingAttemptsExhaustedError`, `InternalError` | the upload ended `failed`, for a reason that is the service's | `ERROR` |
 | `StorageUnavailableError`, `ConcurrentUpdateError` | the database was away for this run; nothing of it was written, and Celery runs the task again (§8.7) — the upload is not ended, its next line ends it | `WARNING` |
@@ -2144,10 +2147,8 @@ omission.
 | Stage | The fork |
 |---|---|
 | 3 | The value of `SIMILARITY_THRESHOLD`: 0.30 is a starting value, to be calibrated by measurement on real guidebooks at the first implementation |
-| 3 | Confirming the indexing figures by measurement on the target instance: `MAX_PARSED_TEXT_LENGTH`, `MAX_CHUNKS_PER_DOCUMENT`, `INGEST_P95_BUDGET` and the two time limits are derived from ~0.04 s per chunk, not measured. A document at the limit is indexed on the dev stack; if it does not fit, `MAX_CHUNKS_PER_DOCUMENT` is reduced rather than the time limit raised past the broker's acknowledgement timeout |
-| 3 | Confirming `ACCEPT_P95_BUDGET` the same way, with a file at `MAX_UPLOAD_SIZE` |
-| 3 | The embedding batch (256 chunks) is a starting value: the worker's peak memory and how often the time limit is checked both depend on it, and it is settled in the same measured run |
-| 3 | How long the swap of a document at the limit holds its lock — deleting and inserting 5,000 chunks in one transaction. A replacement or deletion arriving meanwhile waits `2 s` and then answers `500`, for its caller to repeat; if the measured swap is longer than that, the wait a request is given for this lock is what changes — bounded by the query timeout (5 s), which would otherwise cut the wait first |
+| 3 | Documents of several hundred pages: `MAX_PARSED_TEXT_LENGTH` 2,000,000 and `MAX_CHUNKS_PER_DOCUMENT` 5,000. Measured on the dev stack (6 cores, 2026-12-28) with 4,973 chunks: indexing took 4.5–10 min, against the 10 min `INDEXING_TIME_LIMIT`; the swap held the document's lock 2.5–4.7 s, past the 2 s a request waits for it, so a replacement or deletion arriving then would answer `500`; search stayed at p95 37 ms, within its budget and with no ANN index (A-7). Left out until the worker's instance is chosen — on a slower one such a document does not fit the time limit — and the swap is made shorter than the lock wait, for instance by sending the vectors in binary |
+| 3 | Confirming `ACCEPT_P95_BUDGET` by measurement, with a file at `MAX_UPLOAD_SIZE` |
 
 ## Extensions
 

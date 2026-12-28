@@ -91,6 +91,10 @@ def stop(process: subprocess.Popen[str], sig: int = signal.SIGTERM) -> None:
         process.wait(timeout=10)
 
 
+UPLOAD_OWNER = "user-worker"
+"""The owner `accept_upload` uploads as — the owner the document's lock is keyed by."""
+
+
 def accept_upload(pg_dsn: str, broker: RabbitMqContainer, content: bytes) -> str:
     """An upload accepted as a request accepts it — its document, its file and its task in
     one transaction, published to the real broker — on the SQLAlchemy stack's storage."""
@@ -108,7 +112,7 @@ def accept_upload(pg_dsn: str, broker: RabbitMqContainer, content: bytes) -> str
             uow=uow,
         ).execute(
             CreateDocumentCmd(
-                owner="user-worker", name="Guidebook", content=content, mime_type="text/plain"
+                owner=UPLOAD_OWNER, name="Guidebook", content=content, mime_type="text/plain"
             )
         )
         return view.document_id

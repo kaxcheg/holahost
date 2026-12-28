@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING
 import pytest
 from holahost_django import DjangoUnitOfWork
 from holahost_http import ASGIApp
+from sqlalchemy import create_engine, text
 from tests._support.builders import make_document_with_chunks
 from tests._support.db import AsOwner, build_test_uow, hold, owner_transaction
 
@@ -109,6 +110,47 @@ def test_put_then_get_roundtrips_the_bytes_and_the_format(
     assert fetched == _PDF
     assert fetched is not None
     assert isinstance(fetched.content, bytes)
+
+
+def test_the_file_travels_apart_from_the_statement_that_stores_it(
+    sources: DjangoDocumentSources,
+    repo: DjangoDocumentsRepo,
+    document: Document,
+    as_owner: AsOwner,
+    uow: DjangoUnitOfWork,
+    pg_dsn: str,
+) -> None:
+    """Bound by the server, as on the SQLAlchemy stack — not spliced into the statement's
+    text, which is what Postgres shows of a session to others and writes whole to its log
+    when the statement fails. A guest's guidebook, door codes and Wi-Fi passwords in it,
+    has no place there. Read from another session, as anyone watching would see it."""
+    secret = SourceFile(MimeType("text/plain"), b"Wi-Fi: guest / pass1234")
+    with as_owner("user-1"):
+        hold(repo, document.id)
+        with uow.connection().cursor() as cursor:
+            cursor.execute("SELECT pg_backend_pid()")
+            (pid,) = cursor.fetchone()
+        sources.put(document.id, 1, secret)
+        statement = _last_statement_of(pg_dsn, pid)
+
+    assert "INSERT" in statement.upper()
+    assert secret.content.hex() not in statement
+    assert "pass1234" not in statement
+
+
+def _last_statement_of(pg_dsn: str, pid: int) -> str:
+    """The text of the last statement session `pid` ran, as `pg_stat_activity` shows it to
+    another session of the same role."""
+    engine = create_engine(pg_dsn)
+    try:
+        with engine.connect() as watcher:
+            query = watcher.execute(
+                text("SELECT query FROM pg_stat_activity WHERE pid = :pid"), {"pid": pid}
+            ).scalar_one()
+    finally:
+        engine.dispose()
+    found: str = query
+    return found
 
 
 def test_a_file_is_addressed_by_the_upload_s_version(

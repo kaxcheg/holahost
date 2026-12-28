@@ -17,7 +17,10 @@ from domain.value_objects.document_status import DocumentStatus
 from domain.value_objects.indexing_failure import IndexingFailure
 from domain.value_objects.mime_type import MimeType
 from domain.value_objects.owner_subject import OwnerSubject
+from infrastructure.db.document_lock import lock_document_statement
 from infrastructure.db.sqlalchemy import schema
+
+_LOCK_DOCUMENT = sa.text(lock_document_statement(":id"))
 
 # Rows per INSERT statement. One statement for a whole document does not fit the session's
 # statement timeout once a document holds thousands of chunks, and a statement per row is
@@ -77,8 +80,9 @@ def _chunk_values(chunk: Chunk) -> dict[str, Any]:
 
 
 def _hold(conn: Connection, document_id: DocumentId) -> None:
-    """Take the document's lock, by its identifier, until the transaction ends — the one
-    lock a document has.
+    """Take the document's lock, by its owner and identifier, until the transaction ends —
+    the one lock a document has (`infrastructure.db.document_lock` says how it is keyed and
+    why the owner is in it).
 
     An advisory lock keyed by the identifier rather than a lock on the row, because the
     port asks for more than a row lock can give: a locking read has to wait for a
@@ -93,9 +97,7 @@ def _hold(conn: Connection, document_id: DocumentId) -> None:
     every session runs READ COMMITTED, a snapshot per statement
     (`holahost_db.TRANSACTION_ISOLATION` says why).
     """
-    conn.execute(
-        sa.select(sa.func.pg_advisory_xact_lock(sa.func.hashtextextended(str(document_id), 0)))
-    )
+    conn.execute(_LOCK_DOCUMENT, {"id": str(document_id)})
 
 
 def _insert_chunks(conn: Connection, chunks: list[Chunk]) -> None:

@@ -146,14 +146,19 @@ def index_document(
         raise
     except Exception as unforeseen:
         reason = _reason(unforeseen)
+        recorded: IndexingResult | None = None
         try:
-            fail.execute(failure(INTERNAL_ERROR_CODE, {}))
+            recorded = fail.execute(failure(INTERNAL_ERROR_CODE, {}))
         except RETRIED_FAILURES as away:
             line.write(type(away).__name__, started, error_reason=f"{reason}; {_reason(away)}")
             raise
         except Exception as unrecorded:
             reason += f"; recording it failed: {_reason(unrecorded)}"
-        line.write(INTERNAL_ERROR_CODE, started, error_reason=reason)
+        # What became of the upload: `failed` with `InternalError` — or nothing, when a newer
+        # upload superseded it or its document is gone, and then the line says `skipped`.
+        # Either way the defect is the service's, so the line is an error.
+        outcome = INTERNAL_ERROR_CODE if recorded is None else _outcome(recorded)
+        line.write(outcome, started, result=recorded, error_reason=reason, level=logging.ERROR)
         return
 
     timer.record_remainder(time.monotonic() - started)
@@ -162,6 +167,14 @@ def index_document(
 
 def _reason(error: BaseException) -> str:
     return f"{type(error).__name__}: {error}"
+
+
+def _level_of(outcome: str) -> int:
+    if outcome in {"success", "skipped"}:
+        return logging.INFO
+    if outcome in _SERVICE_FAILURES:
+        return logging.ERROR
+    return logging.WARNING
 
 
 def _outcome(result: IndexingResult) -> str:
@@ -189,16 +202,11 @@ class _Line:
         result: IndexingResult | None = None,
         stage_ms: dict[str, float] | None = None,
         error_reason: str | None = None,
+        level: int | None = None,
     ) -> None:
-        if outcome in {"success", "skipped"}:
-            level = logging.INFO
-        elif outcome in _SERVICE_FAILURES:
-            level = logging.ERROR
-        else:
-            level = logging.WARNING
         log_event(
             "op_completed",
-            level=level,
+            level=_level_of(outcome) if level is None else level,
             route=TASK_ROUTE,
             outcome=outcome,
             duration_ms=(time.monotonic() - started) * 1000,

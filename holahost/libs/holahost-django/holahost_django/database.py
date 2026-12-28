@@ -71,6 +71,12 @@ def app_database(
             "options": session_options(
                 statement_timeout_ms=statement_timeout_ms, lock_timeout_ms=lock_timeout_ms
             ),
+            # Values bound by the server, as the SQLAlchemy stack's are, not spliced into the
+            # statement by the client — Django's default with psycopg 3. Spliced, an uploaded
+            # file or a chunk's text becomes part of the statement's text: what Postgres
+            # shows of a session to others, and writes whole to its log when the statement
+            # fails.
+            "server_side_binding": True,
         },
     }
 
@@ -79,7 +85,9 @@ def superuser_database(settings: SuperuserSettings) -> dict[str, Any]:
     """The migration run's connection: the bootstrap superuser, unpooled, untimed.
 
     No pool — one connection for the life of a short process. No timeouts — DDL that
-    legitimately runs long must not be cut off.
+    legitimately runs long must not be cut off. Values spliced into statements by the
+    client, Django's default: DDL takes no bound parameters, and Django's schema editor
+    passes some.
     """
     return {
         "ENGINE": POSTGRES_ENGINE,
